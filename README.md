@@ -6,6 +6,10 @@ Nyala is for the case where the only durable place to keep work is a mounted
 filesystem with atomic replace — a registry document store — and the work must
 still survive a crash of every participant.
 
+![A male nyala in Maputo, Mozambique](https://upload.wikimedia.org/wikipedia/commons/thumb/1/17/Nyala_%28Tragelaphus_angasii%29_male_Maputo.jpg/960px-Nyala_%28Tragelaphus_angasii%29_male_Maputo.jpg)
+
+*A male nyala (Tragelaphus angasii) in Maputo, Mozambique; the nyala is a shy, spiral-horned antelope of dense thickets and riverine bush in south-eastern Africa. Photograph: Charles J. Sharp, CC BY-SA 4.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Nyala_%28Tragelaphus_angasii%29_male_Maputo.jpg).*
+
 ```go
 store := nyala.NewMemory()                 // or nyala.OpenSassaby("/mounted/root")
 q := nyala.New(store, nyala.WithTTL(time.Minute), nyala.WithMaxAttempts(5))
