@@ -1,7 +1,7 @@
-.PHONY: build test vet fmt check
+.PHONY: build test vet fmt check install
 
 build:
-	go build ./...
+	go build -trimpath -o bin/nyala ./cmd/nyala
 
 test:
 	go test -race ./...
@@ -17,3 +17,6 @@ check:
 	gofmt -l . | (! grep .)
 	go vet ./...
 	go test -race ./...
+
+install:
+	./install.sh

@@ -28,7 +28,25 @@ to a rule in SEMANTICS.md is always recorded here.
 - `OpenSassaby` — a mounted-store backend whose compare-and-swap is the
   filesystem's, refused with `ErrNotMounted` when the root is not a FUSE mount.
 
-### Notes
+### Added — M2, the worker
 
-- Worker rules W1–W4 are written down and not yet implemented; each names the test
-  that will pin it.
+- `Worker` with a drain loop, concurrency, and an idle tick that is a normal
+  state rather than an error (`W1`).
+- Redelivery in place after a claim is left unsettled and its lease lapses (`W2`).
+- Graceful shutdown: a cancelled run releases its claims immediately instead of
+  leaving them under a lease until the deadline (`W3`), and `Queue.Release` is the
+  operation it uses.
+- Declared handlers: a `Registry` of `kind -> program + args + TTL`, loaded from
+  JSON for the CLI; a payload can never name an executable, and an undeclared kind
+  is dead-lettered with that reason (`W4`).
+- `ExecRunner`: the payload on stdin, the job identity in the environment, the
+  process's exit status deciding retry (`2` is the fatal convention).
+
+### Added — M3, the CLI
+
+- `nyala enqueue | peek | status | work | dlq retry`, `--store-root` or
+  `$NYALA_STORE_ROOT`, `status --json` for a supervisor, and `dlq retry` as the
+  operator's recovery path.
+- `Queue.EnqueueAfter` for a delayed partition, and `Queue.Requeue` to move a
+  dead-lettered job back to the tail with a fresh attempt budget.
+- `install.sh` and `make install` build `bin/nyala`.

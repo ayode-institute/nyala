@@ -39,6 +39,10 @@ names the test that pins it.
 
 ## Status
 
+**M3 — the CLI.** `nyala enqueue | peek | status --json | work | dlq retry`, with
+`install.sh` building `bin/nyala`. `status --json` is the supervisor surface; a
+dead-lettered job can be inspected and requeued without touching the store by hand.
+
 **M1 — the queue.** `Enqueue`, `Claim`, `Ack`, `Retry`, `Peek` and `Status` over
 the store, with per-partition ordering, leased claims, fenced acks, exponential
 backoff and a dead-letter document. All eight queue rules are pinned by tests,
@@ -46,8 +50,8 @@ including `Q4` (a superseded worker's ack is refused) and `Q7` (a drained
 partition leaves nothing behind). A mounted-store backend (`OpenSassaby`) ships
 behind a mount guard.
 
-M2 adds the worker process. M3 adds the CLI. M4 adds the first consumer, in
-another repository.
+M2 adds the worker process. M4 adds the first consumer, in another repository —
+deliberately not here.
 
 ## Design notes
 
@@ -65,8 +69,14 @@ another repository.
 ## Building
 
 ```
-make check   # headers, vet, tests
-make test
+./install.sh          # bin/nyala
+make check            # headers, gofmt, vet, race tests
+```
+
+```
+nyala enqueue --store-root /mounted --partition issue:o/p#1 --kind announce --payload @job.json
+nyala status  --store-root /mounted --json
+nyala work    --store-root /mounted --handlers handlers.json --once
 ```
 
 ## Licence

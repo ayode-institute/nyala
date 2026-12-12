@@ -114,6 +114,7 @@ func (q *Queue) Enqueue(ctx context.Context, partition string, job Job) (Job, er
 		if err != nil {
 			return Job{}, err
 		}
+		job.Partition = partition
 		job.Seq = state.NextSeq
 		job.Version = 1
 		job.Attempts = 0
@@ -153,6 +154,36 @@ func (q *Queue) Enqueue(ctx context.Context, partition string, job Job) (Job, er
 	return Job{}, ErrContended
 }
 
+// EnqueueAfter appends a job and delays the partition until now+delay. The delay
+// is the partition's due time — the queue is ordered, so a single job cannot be
+// delayed past the ones behind it without breaking that order.
+func (q *Queue) EnqueueAfter(ctx context.Context, partition string, job Job, delay time.Duration) (Job, error) {
+	enqueued, err := q.Enqueue(ctx, partition, job)
+	if err != nil || delay <= 0 {
+		return enqueued, err
+	}
+	due := q.opts.Now().UTC().Add(delay)
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		state, version, err := q.readPartition(ctx, partition)
+		if err != nil {
+			return enqueued, err
+		}
+		if !state.AvailableAt.Before(due) {
+			return enqueued, nil
+		}
+		state.AvailableAt = due
+		state.Version++
+		if err := q.writePartition(ctx, partition, &state, version); err != nil {
+			if errors.Is(err, ErrStale) {
+				continue
+			}
+			return enqueued, err
+		}
+		return enqueued, nil
+	}
+	return enqueued, ErrContended
+}
+
 // Claim takes the head of a partition under a lease. It returns ErrNoJob when
 // there is nothing to do: the partition is empty, its due time has not arrived,
 // or the head is held under a live lease.
@@ -183,6 +214,7 @@ func (q *Queue) Claim(ctx context.Context, partition, owner string) (Job, error)
 		if err != nil {
 			return Job{}, err
 		}
+		job.Partition = partition
 		if !bumped {
 			job.Attempts++
 			bumped = true
@@ -266,6 +298,24 @@ func (q *Queue) Retry(ctx context.Context, partition string, job Job, owner, rea
 	return nil
 }
 
+// Release gives a claim back without settling it. It is what a worker does when
+// it is shutting down rather than when a handler failed: the lease is cleared and
+// the job is claimable immediately, with no backoff. The claim still counts as an
+// attempt, because the handler did start.
+func (q *Queue) Release(ctx context.Context, partition string, job Job, owner string) error {
+	state, version, err := q.readPartition(ctx, partition)
+	if err != nil {
+		return err
+	}
+	if err := q.requireLease(&state, job, owner); err != nil {
+		return err
+	}
+	state.clearLease(job.Seq)
+	state.AvailableAt = time.Time{}
+	state.Version++
+	return q.writePartition(ctx, partition, &state, version)
+}
+
 // Peek returns the queued jobs of a partition in order, without claiming them.
 func (q *Queue) Peek(ctx context.Context, partition string) ([]Job, error) {
 	state, _, err := q.readPartition(ctx, partition)
@@ -281,6 +331,66 @@ func (q *Queue) Peek(ctx context.Context, partition string) ([]Job, error) {
 		jobs = append(jobs, *job)
 	}
 	return jobs, nil
+}
+
+// TTL is the claim lifetime this queue grants.
+func (q *Queue) TTL() time.Duration { return q.opts.TTL }
+
+// Requeue moves a dead-lettered job back to the tail of its partition with a
+// fresh attempt budget. The dead-letter record is removed only after the enqueue
+// succeeds, so a failure here cannot lose the job.
+func (q *Queue) Requeue(ctx context.Context, partition string, seq uint64) (Job, error) {
+	letter, version, err := q.readDeadLetter(ctx, partition)
+	if err != nil {
+		return Job{}, err
+	}
+	index := -1
+	for i, item := range letter.Items {
+		if item.Seq == seq {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return Job{}, fmt.Errorf("%w: no dead letter at %s seq %d", ErrNoJob, partition, seq)
+	}
+	item := letter.Items[index]
+	job, err := q.Enqueue(ctx, partition, Job{
+		Kind:           item.Kind,
+		Payload:        item.Payload,
+		IdempotencyKey: item.IdempotencyKey,
+		MaxAttempts:    q.opts.MaxAttempts,
+	})
+	if err != nil {
+		return Job{}, err
+	}
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		current, currentVersion, err := q.readDeadLetter(ctx, partition)
+		if err != nil {
+			return job, err
+		}
+		kept := current.Items[:0]
+		for _, existing := range current.Items {
+			if existing.Seq != seq || existing.ID != item.ID {
+				kept = append(kept, existing)
+			}
+		}
+		current.Items = kept
+		current.Version++
+		body, err := json.Marshal(current)
+		if err != nil {
+			return job, err
+		}
+		if _, err := q.store.CAS(q.deadLetterPath(partition), currentVersion, body); err != nil {
+			if errors.Is(err, ErrStale) {
+				continue
+			}
+			return job, err
+		}
+		return job, nil
+	}
+	_ = version
+	return job, ErrContended
 }
 
 // Status is what a supervisor reads.

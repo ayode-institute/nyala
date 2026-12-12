@@ -38,6 +38,11 @@ its own.
 
 ## Queue (M1, implemented)
 
+**Q9 — a released claim is immediately claimable and costs no backoff.** A worker
+that is shutting down gives its job back rather than leaving it under a lease; the
+claim still counts as an attempt, because the handler did start.
+`TestW3ShutdownSettlesInFlight`
+
 **Q1 — order within a partition; parallelism across partitions.** Only the head
 of a partition is claimable: an entry whose sequence is not `headSeq` is never
 claimed, even when idle workers exist.
@@ -77,7 +82,7 @@ enqueued survives a crash of every participant.
 
 ---
 
-## Worker (M2, planned)
+## Worker (M2, implemented)
 
 **W1 — a worker claims, executes and settles, and a tick with nothing claimable is
 a normal idle**, not an error and not a spin.
@@ -91,7 +96,8 @@ after the lease lapses** — the at-least-once rule stated as a test.
 `TestW3ShutdownSettlesInFlight`
 
 **W4 — handlers are declared, not supplied.** A job's `kind` selects a registered
-program and TTL; a payload can never name an executable.
+program and TTL; a payload can never name an executable, and an undeclared kind is
+dead-lettered with that reason rather than retried.
 `TestW4PayloadCannotNameAProgram`
 
 ---

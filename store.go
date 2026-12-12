@@ -72,7 +72,10 @@ type Partition struct {
 type Job struct {
 	Version int    `json:"version"`
 	ID      string `json:"id"`
-	Seq     uint64 `json:"seq"`
+	// Partition is the queue the job belongs to, carried so a worker can settle
+	// what it claimed without being told again.
+	Partition string `json:"partition"`
+	Seq       uint64 `json:"seq"`
 	// Kind selects the handler that executes this job.
 	Kind string `json:"kind"`
 	// Payload is the handler's input, opaque to the queue.
