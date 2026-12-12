@@ -94,14 +94,22 @@ func (s *sassabyStore) CAS(path, expected string, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	target := full + "=" + expected
-	flags := os.O_WRONLY | os.O_TRUNC
-	if expected == "" {
-		flags |= os.O_CREATE
+	// A document's directory is created on first write: the queue names its
+	// partitions, and a partition's directory cannot be expected to exist before
+	// the partition does.
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return "", err
+	}
+	// Creation is exclusive on the plain path; a write cheapens itself by naming
+	// the version it read, which the store validates. A suffix on a create would
+	// be "=<nothing>", which the store refuses as an invalid name.
+	target, flags := full, os.O_WRONLY|os.O_CREATE|os.O_EXCL
+	if expected != "" {
+		target, flags = full+"="+expected, os.O_WRONLY|os.O_TRUNC
 	}
 	file, err := os.OpenFile(target, flags, 0o666)
 	if err != nil {
-		if errors.Is(err, syscall.ESTALE) || errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ESTALE) || errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("%w: %s", ErrStale, path)
 		}
 		return "", err

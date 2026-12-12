@@ -617,16 +617,18 @@ func (q *Queue) readDeadLetter(ctx context.Context, partition string) (DeadLette
 // Paths. A partition is escaped so it stays a single segment: a name may contain
 // a colon, a hash or a percent sign, but a slash would turn one partition into a
 // tree of directories and make listing ambiguous.
+// A document is a JSONL file, and a mounted store names those with a leading @:
+// a file without it is an invalid name (EINVAL) rather than a plain file.
 func (q *Queue) statePath(partition string) string {
-	return "queue/" + escapePartition(partition) + "/state"
+	return "queue/" + escapePartition(partition) + "/@state"
 }
 
 func (q *Queue) itemPath(partition string, seq uint64) string {
-	return fmt.Sprintf("queue/%s/items/%016d", escapePartition(partition), seq)
+	return fmt.Sprintf("queue/%s/@%016d", escapePartition(partition), seq)
 }
 
 func (q *Queue) deadLetterPath(partition string) string {
-	return "deadletter/" + escapePartition(partition)
+	return "deadletter/" + escapePartition(partition) + "/@state"
 }
 
 func escapePartition(partition string) string { return strings.ReplaceAll(partition, "/", "%2F") }
