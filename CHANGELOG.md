@@ -42,6 +42,14 @@ to a rule in SEMANTICS.md is always recorded here.
 - `ExecRunner`: the payload on stdin, the job identity in the environment, the
   process's exit status deciding retry (`2` is the fatal convention).
 
+### Added — a live smoke test
+
+- `tests/smoke.sh`: enqueue, a declared handler settling a job, an undeclared kind
+  reaching the dead letter, and a CLI requeue, all against a real mounted store in
+  a store root of its own. The three defects the in-memory store could not reveal
+  (the `@` document prefix, exclusive create, directory-on-first-write) are what
+  it exists to catch.
+
 ### Added — M3, the CLI
 
 - `nyala enqueue | peek | status | work | dlq retry`, `--store-root` or

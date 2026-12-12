@@ -66,6 +66,18 @@ deliberately not here.
 - **Handlers are declared, not supplied.** A job's `kind` selects a registered
   program and TTL; a payload can never name an executable.
 
+## The mounted store's rules
+
+Three things only a real mount teaches, now covered by `tests/smoke.sh`:
+
+- a document is a **JSONL file named `@…`**; a plain name is refused with `EINVAL`;
+- **creating** a document is an exclusive open of the plain path; a write names the version it read (`<path>=<version>`);
+- a document's **directory is created on first write**, because a partition's directory cannot pre-exist its partition.
+
+`./install.sh && bash tests/smoke.sh` exercises enqueue, a declared handler, the
+dead letter and a CLI requeue against a real store, in a store root of its own so
+it never touches a live queue.
+
 ## Building
 
 ```
