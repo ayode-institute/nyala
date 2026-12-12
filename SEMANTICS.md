@@ -1,0 +1,103 @@
+# Nyala semantics
+
+Normative. Each rule names the test that pins it. A rule without a test is a
+wish; a test without a rule is a habit.
+
+Statuses: **implemented** (M0), **planned** (M1 store-and-queue, M2 worker).
+
+---
+
+## Store (M0, implemented)
+
+**S1 — absence is a state, not an error.** Reading an absent document returns no
+data and no version; removing one is a no-op.
+`TestS1AbsentDocumentReadsAsEmpty`
+
+**S2 — creation is once.** A compare-and-swap with an empty expected version
+creates the document, and fails with `ErrStale` if it already exists.
+`TestS2CreateIsOnceOnly`
+
+**S3 — a write is accepted only against the version it read.** A spent version is
+refused with `ErrStale`; the accepted bytes are what the next read sees.
+`TestS3StaleWriteIsRefused`
+
+**S4 — under concurrent writers, exactly one wins per version.** Every claim and
+every ack in this package rests on this property.
+`TestS4ConcurrentCASHasOneWinner`
+
+**S5 — listing names direct entries, not nested documents.** A worker can
+enumerate partitions without reading them.
+`TestS5ListNamesDirectoriesNotNestedDocuments`
+
+**S6 — a store is safe for concurrent use.** A caller that must give up does so
+by not calling, not by cancelling a store operation: the store has no context of
+its own.
+`TestS6StoreHonoursCancelledContext`
+
+---
+
+## Queue (M1, planned)
+
+**Q1 — order within a partition; parallelism across partitions.** Only the head
+of a partition is claimable: an entry whose sequence is not `headSeq` is never
+claimed, even when idle workers exist.
+`TestQ1OnlyTheHeadIsClaimable`
+
+**Q2 — a claim is a lease, and expiry is the only liveness rule.** A claim writes
+`leaseUntil`; while it is in the future no other worker may claim the same
+sequence; once it has passed the head is claimable again, with no nack required.
+`TestQ2ExpiredLeaseIsClaimableAgain`
+
+**Q3 — attempts count claims, not failures.** The attempt is incremented in the
+same swap that grants the lease, so a job that kills its worker on every claim
+reaches `MaxAttempts` instead of circulating.
+`TestQ3AttemptsCountClaims`
+
+**Q4 — an ack is accepted only from the lease holder.** A worker whose lease was
+reaped and re-claimed cannot ack; its result is discarded rather than overwriting
+a newer attempt.
+`TestQ4AckIsFenced`
+
+**Q5 — a nack keeps the job's position and sets a due time.** Backoff is
+`min(base·2^attempts, cap)`; the job is re-claimable after `availableAt` and
+still at the head.
+`TestQ5NackKeepsPositionAndBacksOff`
+
+**Q6 — a job past its attempts, or a non-retryable failure, moves to the
+dead-letter document with its reason, attempt count and last error.**
+`TestQ6DeadLetterCarriesItsReason`
+
+**Q7 — draining is bounded.** Acking removes the item document and advances
+`headSeq`, so a drained partition's documents do not grow with throughput.
+`TestQ7DrainedPartitionStaysSmall`
+
+**Q8 — enqueue is durable before it returns.** A job that the caller has seen
+enqueued survives a crash of every participant.
+`TestQ8EnqueueIsDurable`
+
+---
+
+## Worker (M2, planned)
+
+**W1 — a worker claims, executes and settles, and a tick with nothing claimable is
+a normal idle**, not an error and not a spin.
+`TestW1IdleTickIsNormal`
+
+**W2 — a crash between execution and ack causes redelivery, in the same position,
+after the lease lapses** — the at-least-once rule stated as a test.
+`TestW2CrashMidJobRedeliversInPlace`
+
+**W3 — graceful shutdown stops claiming, settles in-flight work, then exits.**
+`TestW3ShutdownSettlesInFlight`
+
+**W4 — handlers are declared, not supplied.** A job's `kind` selects a registered
+program and TTL; a payload can never name an executable.
+`TestW4PayloadCannotNameAProgram`
+
+---
+
+## Non-goals
+
+Exactly-once execution, distributed consensus, cron scheduling, workflow graphs,
+and priority ordering. None of these are refused forever; each would be an
+amendment to this document, and the amendment is the thing to argue about.

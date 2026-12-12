@@ -1,0 +1,74 @@
+# Nyala
+
+Durable, ordered, leased job execution on a store that offers compare-and-swap.
+
+Nyala is for the case where the only durable place to keep work is a mounted
+filesystem with atomic replace — a registry document store — and the work must
+still survive a crash of every participant.
+
+Today's surface is the store, which is what the queue rests on:
+
+```go
+store := nyala.NewMemory()          // in-process; a mounted store follows in M1
+version, err := store.CAS("queue/issue:owner", "", partitionJSON)  // create
+data, version, err := store.Read("queue/issue:owner")              // read
+```
+
+The queue surface that M1 adds, shown so the shape is agreed before the code:
+
+```go
+job, err := nyala.Enqueue(ctx, store, "issue:owner/project#4979", nyala.Job{
+    Kind:           "announce-transition",
+    Payload:        payload,
+    IdempotencyKey: "run-1:visit-2:pull-request->pull-request-reviewed",
+})
+```
+
+## What it guarantees
+
+- **At-least-once.** A job may run twice; handlers are idempotent on
+  `IdempotencyKey`. Exactly-once is a non-goal.
+- **Order within a partition, parallelism across partitions.** Only the head of a
+  partition is claimable.
+- **Claims are leases.** `leaseUntil` is the only liveness rule: expiry, not a
+  nack, is what makes an interrupted job claimable again.
+- **Acks are fenced.** An ack is accepted only from the worker that still holds
+  the lease.
+- **Drained means empty.** `headSeq == nextSeq` and no unexpired claim — not
+  "the worker finished a pass".
+
+The full contract, rule by rule, is **[SEMANTICS.md](SEMANTICS.md)**; each rule
+names the test that pins it.
+
+## Status
+
+**M0 — the contract and the store surface.** The `Store` interface, the document
+types, an in-memory store with real compare-and-swap semantics, and the six store
+rules under test.
+
+M1 adds the queue (claims, acks, backoff, dead letters). M2 adds the worker
+process. M3 adds the CLI. M4 adds the first consumer, in another repository.
+
+## Design notes
+
+- The **dead-letter document lives in the store** — small, rare, and inspectable
+  with the same `peek` as the live queue. Completed work does not: it belongs to
+  the worker's local state directory.
+- **No append log is required for correctness.** Ordering comes from `headSeq` in
+  a compared-and-swapped document, so a history append is telemetry that may be
+  rotated or dropped.
+- **No lease renewal in v1.** Renewal adds a heartbeat and a class of "renewed too
+  late" bugs; the price is redelivery, which the contract already allows.
+- **Handlers are declared, not supplied.** A job's `kind` selects a registered
+  program and TTL; a payload can never name an executable.
+
+## Building
+
+```
+make check   # headers, vet, tests
+make test
+```
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
