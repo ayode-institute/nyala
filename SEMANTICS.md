@@ -36,7 +36,7 @@ its own.
 
 ---
 
-## Queue (M1, planned)
+## Queue (M1, implemented)
 
 **Q1 — order within a partition; parallelism across partitions.** Only the head
 of a partition is claimable: an entry whose sequence is not `headSeq` is never

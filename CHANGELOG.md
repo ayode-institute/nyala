@@ -12,7 +12,23 @@ to a rule in SEMANTICS.md is always recorded here.
   `Store` interface, and an in-memory store with genuine compare-and-swap
   (`ErrStale` on a spent version, one winner under concurrency).
 
+### Added — M1, the queue
+
+- `Queue` with `Enqueue`, `Claim`, `Ack`, `Retry`, `Peek`, `Status`,
+  `DeadLetters` and `Partitions`, over any `Store`.
+- Per-partition ordering: only the head is claimable (`Q1`).
+- Leased claims whose expiry is the only liveness rule (`Q2`), with attempts
+  counted at claim so a job that kills its worker reaches the dead letter rather
+  than circulating (`Q3`).
+- Fenced acks: a superseded worker's ack is refused with `ErrLeaseLost` (`Q4`).
+- Exponential backoff on a retryable nack, keeping the job's position (`Q5`), and
+  a dead-letter document carrying reason, attempts and last error (`Q6`).
+- Bounded drain: settled jobs remove their documents, so a partition does not grow
+  with throughput (`Q7`), and an enqueue is durable before it returns (`Q8`).
+- `OpenSassaby` — a mounted-store backend whose compare-and-swap is the
+  filesystem's, refused with `ErrNotMounted` when the root is not a FUSE mount.
+
 ### Notes
 
-- The queue rules Q1–Q8 and worker rules W1–W4 are written down and not yet
-  implemented; each names the test that will pin it.
+- Worker rules W1–W4 are written down and not yet implemented; each names the test
+  that will pin it.

@@ -6,22 +6,19 @@ Nyala is for the case where the only durable place to keep work is a mounted
 filesystem with atomic replace — a registry document store — and the work must
 still survive a crash of every participant.
 
-Today's surface is the store, which is what the queue rests on:
-
 ```go
-store := nyala.NewMemory()          // in-process; a mounted store follows in M1
-version, err := store.CAS("queue/issue:owner", "", partitionJSON)  // create
-data, version, err := store.Read("queue/issue:owner")              // read
-```
+store := nyala.NewMemory()                 // or nyala.OpenSassaby("/mounted/root")
+q := nyala.New(store, nyala.WithTTL(time.Minute), nyala.WithMaxAttempts(5))
 
-The queue surface that M1 adds, shown so the shape is agreed before the code:
-
-```go
-job, err := nyala.Enqueue(ctx, store, "issue:owner/project#4979", nyala.Job{
+job, err := q.Enqueue(ctx, "issue:owner/project#4979", nyala.Job{
     Kind:           "announce-transition",
     Payload:        payload,
     IdempotencyKey: "run-1:visit-2:pull-request->pull-request-reviewed",
 })
+
+claimed, err := q.Claim(ctx, "issue:owner/project#4979", "worker-1")  // ErrNoJob when nothing is due
+// ... run the handler ...
+err = q.Ack(ctx, "issue:owner/project#4979", claimed, "worker-1")     // ErrLeaseLost if superseded
 ```
 
 ## What it guarantees
@@ -42,12 +39,15 @@ names the test that pins it.
 
 ## Status
 
-**M0 — the contract and the store surface.** The `Store` interface, the document
-types, an in-memory store with real compare-and-swap semantics, and the six store
-rules under test.
+**M1 — the queue.** `Enqueue`, `Claim`, `Ack`, `Retry`, `Peek` and `Status` over
+the store, with per-partition ordering, leased claims, fenced acks, exponential
+backoff and a dead-letter document. All eight queue rules are pinned by tests,
+including `Q4` (a superseded worker's ack is refused) and `Q7` (a drained
+partition leaves nothing behind). A mounted-store backend (`OpenSassaby`) ships
+behind a mount guard.
 
-M1 adds the queue (claims, acks, backoff, dead letters). M2 adds the worker
-process. M3 adds the CLI. M4 adds the first consumer, in another repository.
+M2 adds the worker process. M3 adds the CLI. M4 adds the first consumer, in
+another repository.
 
 ## Design notes
 
