@@ -6,6 +6,10 @@ Nyala is for the case where the only durable place to keep work is a mounted
 filesystem with atomic replace — a registry document store — and the work must
 still survive a crash of every participant.
 
+![A male nyala in Maputo, Mozambique](https://upload.wikimedia.org/wikipedia/commons/thumb/1/17/Nyala_%28Tragelaphus_angasii%29_male_Maputo.jpg/960px-Nyala_%28Tragelaphus_angasii%29_male_Maputo.jpg)
+
+*A male nyala (Tragelaphus angasii) in Maputo, Mozambique; the nyala is a shy, spiral-horned antelope of dense thickets and riverine bush in south-eastern Africa. Photograph: Charles J. Sharp, CC BY-SA 4.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Nyala_%28Tragelaphus_angasii%29_male_Maputo.jpg).*
+
 ```go
 store := nyala.NewMemory()                 // or nyala.OpenSassaby("/mounted/root")
 q := nyala.New(store, nyala.WithTTL(time.Minute), nyala.WithMaxAttempts(5))
@@ -94,3 +98,15 @@ nyala work    --store-root /mounted --handlers handlers.json --once
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+## About ĀYŌDÈ
+
+ĀYŌDÈ is a public benefit corporation dedicated to advancing youth through
+opportunities in digital education. As part of that public mission, we develop our
+internal tooling in the open and release it under the [MIT License](LICENSE), so
+that what we build for our own programs can be inspected, reused and improved by
+anyone.
+
+This project is one of the components we have chosen to release; our educational
+platform and client applications are proprietary. Learn more at
+[ayode.institute](https://ayode.institute).
