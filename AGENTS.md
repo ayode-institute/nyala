@@ -36,3 +36,26 @@ make check
 
 runs the header check, `go vet`, and the tests. A change that cannot pass
 `make check` is not ready to review.
+
+## Workflow
+
+Every change travels the same five steps: plan, plan review, implement, review,
+merge. The normative description is [.agents/workflow.md](.agents/workflow.md);
+the state machine is [.agents/machine.json](.agents/machine.json); this
+repository's layout, commands and prerequisites are
+[.agents/repository.md](.agents/repository.md).
+
+- A plan names its files, its proof and its non-goals. A plan that cannot name
+  its proof is refused.
+- `make check` green is the floor, not the proof: a behaviour change needs a test
+  that fails without it.
+- A review verdict is `approve`, `request_changes` or `blocked`, bound to a
+  commit. A green check proves no behaviour.
+- Only a reviewed, approved commit is merged to `main`. Never force-push `main`.
+- The only terminal states are `succeeded` and `needs-human`. `merged` is a
+  step, never a terminal. The `route-planner` role is repository-owned and never
+  acts in a step.
+
+Optional board automation is project-owned under
+[.agents/board/](.agents/board/); it is disabled unless `transition-map.json`
+sets `enabled: true`.
