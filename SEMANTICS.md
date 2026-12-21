@@ -3,7 +3,7 @@
 Normative. Each rule names the test that pins it. A rule without a test is a
 wish; a test without a rule is a habit.
 
-Statuses: **implemented** (M0), **planned** (M1 store-and-queue, M2 worker).
+Statuses: **implemented** (M0–M3); M4 lives in another repository.
 
 ---
 
