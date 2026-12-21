@@ -38,9 +38,8 @@ type Handler struct {
 	// Args are fixed arguments. They are not expanded and never come from a
 	// payload.
 	Args []string `json:"args,omitempty"`
-	// TTL bounds one execution and the lease it runs under. It must exceed the
-	// slowest expected run; the worker stops the handler at the deadline and the
-	// lease expires with it.
+	// TTL bounds one execution: the worker stops the handler at this deadline.
+	// The claim lease is the queue's TTL, not this value.
 	TTL time.Duration `json:"-"`
 	// TTLSecs carries TTL through JSON configuration.
 	TTLSecs int `json:"ttlSeconds,omitempty"`
