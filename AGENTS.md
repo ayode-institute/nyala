@@ -37,6 +37,15 @@ make check
 runs the header check, `go vet`, and the tests. A change that cannot pass
 `make check` is not ready to review.
 
+## Code retrieval
+
+`.puku.json` selects the curated documentation and source paths for puku. When
+puku is available, build or refresh the index (`puku index build` or
+`puku index refresh`) and use its code-graph and search commands (`puku query
+callers|affected|symbol|references|explain`, `lexical|exact|semantic|hybrid`)
+to inspect callers and documentation. Verify cited files before relying on an
+answer; puku is a static index, not proof of behaviour.
+
 ## Workflow
 
 Every change travels the same five steps: plan, plan review, implement, review,
@@ -52,7 +61,7 @@ repository's layout, commands and prerequisites are
 - A review verdict is `approve`, `request_changes` or `blocked`, bound to a
   commit. A green check proves no behaviour.
 - Only a reviewed, approved commit is merged to `main`. Never force-push `main`.
-- The only terminal states are `succeeded` and `needs-human`. `merged` is a
+- The only terminal state is `closed`; `disposition` is the holding state. `merged` is a
   step, never a terminal. The `route-planner` role is repository-owned and never
   acts in a step.
 

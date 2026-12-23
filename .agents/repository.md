@@ -45,3 +45,13 @@ needs a store uses an in-memory or temporary fixture.
 - Compare-and-swap is the only synchronisation primitive.
 - Handlers are declared, not supplied; a payload never names an executable.
 - No hidden state: everything the queue knows is readable with `peek` or `status`.
+
+## Code search
+
+`.puku.json` configures the curated documentation and source paths used by
+puku's semantic and hybrid search. When puku is available, use
+`puku query callers|affected|symbol|references|explain` for code-graph
+questions and `puku query lexical|exact|semantic|hybrid` for text evidence; the
+index must exist (`puku index build` or `puku index refresh`). Puku is a static
+index: verify cited files and never treat an unavailable or stale index as
+coverage.
