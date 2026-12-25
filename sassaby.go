@@ -32,11 +32,21 @@ type sassabyStore struct {
 	root string
 }
 
+type sassabyTxnStore struct {
+	*sassabyStore
+	control *sassabyControlClient
+	prefix  string
+}
+
 // OpenSassaby opens a Store over a mounted document store. The mount implements
 // compare-and-swap by opening "<path>=<expected>": the filesystem refuses the
 // open when the document's version no longer matches, which is the ESTALE this
 // package maps to ErrStale.
-func OpenSassaby(root string) (Store, error) {
+//
+// Supplying WithControlSocket enables Transact over the daemon's control socket.
+// The socket may also come from SASSABY_SOCKET. Without it the returned Store
+// retains the existing single-document API and does not implement Transactor.
+func OpenSassaby(root string, options ...SassabyOption) (Store, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -55,17 +65,48 @@ func OpenSassaby(root string) (Store, error) {
 	if uint32(st.Type) != fuseSuperMagic {
 		return nil, fmt.Errorf("%w: %s is not a FUSE mount", ErrNotMounted, abs)
 	}
-	return &sassabyStore{root: abs}, nil
+	base := &sassabyStore{root: abs}
+	cfg := sassabyConfig{}
+	for _, option := range options {
+		option(&cfg)
+	}
+	socket := cfg.controlSocket
+	if socket == "" {
+		socket = os.Getenv("SASSABY_SOCKET")
+	}
+	if socket == "" {
+		return base, nil
+	}
+	client, err := newSassabyControlClient(socket)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := client.info()
+	if err != nil {
+		return nil, err
+	}
+	prefix, err := sassabyPrefix(abs, roots)
+	if err != nil {
+		return nil, err
+	}
+	return &sassabyTxnStore{sassabyStore: base, control: client, prefix: prefix}, nil
 }
 
-func (s *sassabyStore) resolve(virtual string) (string, error) {
+func validateDocumentPath(virtual string) error {
 	if virtual == "" || strings.HasPrefix(virtual, "/") {
-		return "", fmt.Errorf("%w: invalid path %q", ErrBadPartition, virtual)
+		return fmt.Errorf("%w: invalid path %q", ErrBadPartition, virtual)
 	}
 	for _, part := range strings.Split(virtual, "/") {
 		if part == "" || part == "." || part == ".." {
-			return "", fmt.Errorf("%w: invalid path %q", ErrBadPartition, virtual)
+			return fmt.Errorf("%w: invalid path %q", ErrBadPartition, virtual)
 		}
+	}
+	return nil
+}
+
+func (s *sassabyStore) resolve(virtual string) (string, error) {
+	if err := validateDocumentPath(virtual); err != nil {
+		return "", err
 	}
 	return filepath.Join(s.root, filepath.FromSlash(virtual)), nil
 }

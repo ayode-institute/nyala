@@ -16,6 +16,8 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 store=${NYALA_STORE_ROOT:-/home/david-ben-yaakov/eland/registry/_queue-smoke}
+socket=${SASSABY_SOCKET:-/home/david-ben-yaakov/eland/.sassaby/control.sock}
+export SASSABY_SOCKET="$socket"
 nyala="$root/bin/nyala"
 work=$(mktemp -d)
 trap 'rm -rf "$work"; rm -rf "$store" 2>/dev/null || true' EXIT
@@ -24,6 +26,7 @@ if [[ ! -x "$nyala" ]]; then
     echo "smoke: build the binary first (./install.sh)" >&2
     exit 2
 fi
+[[ -S "$socket" ]] || { echo "FAIL: no Sassaby control socket at $socket" >&2; exit 1; }
 mkdir -p "$store"
 cat > "$work/handlers.json" <<JSON
 [{"kind":"smoke","program":"/bin/true","ttlSeconds":30}]
@@ -38,12 +41,13 @@ printf '{"n":1}' | "$nyala" enqueue --store-root "$store" --partition smoke --ki
 depth=$("$nyala" status --store-root "$store" --partition smoke --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["depth"])')
 [[ "$depth" == "1" ]] || fail "depth $depth after enqueue"
 
-# 2. A declared handler settles the job.
+# 2. A declared handler settles the job atomically.
 settled=$("$nyala" work --store-root "$store" --handlers "$work/handlers.json" --once --partitions smoke \
     | python3 -c 'import json,sys;print(json.load(sys.stdin)["Settled"])')
 [[ "$settled" == "1" ]] || fail "settled $settled, want 1"
 depth=$("$nyala" status --store-root "$store" --partition smoke --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["depth"])')
 [[ "$depth" == "0" ]] || fail "depth $depth after the worker settled the job"
+[[ ! -f "$store/queue/smoke/@0000000000000000" ]] || fail "settled item document remains"
 
 # 3. An undeclared kind is dead-lettered, and the CLI can requeue it.
 "$nyala" enqueue --store-root "$store" --partition smoke --kind nobody-handles-this >/dev/null
@@ -54,4 +58,12 @@ depth=$("$nyala" status --store-root "$store" --partition smoke --json | python3
 depth=$("$nyala" status --store-root "$store" --partition smoke --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["depth"])')
 [[ "$depth" == "1" ]] || fail "depth $depth after requeue"
 
-echo "PASS — a real mount: durable enqueue, @-named documents, a declared handler settling a job, dead-letter on an undeclared kind, and a CLI requeue"
+# 4. Repair reports and removes legacy unreachable item documents.
+printf '%s\n' '{"id":"orphan","seq":99,"kind":"smoke"}' > "$store/queue/smoke/@0000000000000099"
+"$nyala" repair --store-root "$store" --partition smoke --json | grep -q 'delete-orphan' \
+    || fail "repair did not report the orphan"
+[[ -f "$store/queue/smoke/@0000000000000099" ]] || fail "repair dry-run removed the orphan"
+"$nyala" repair --store-root "$store" --partition smoke --apply --json >/dev/null
+[[ ! -f "$store/queue/smoke/@0000000000000099" ]] || fail "repair apply left the orphan"
+
+echo "PASS — a real mount: atomic durable enqueue, @-named documents, a declared handler settling a job, dead-letter on an undeclared kind, a CLI requeue, and orphan repair"

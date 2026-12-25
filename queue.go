@@ -100,20 +100,31 @@ func New(store Store, options ...Option) *Queue {
 
 // Enqueue appends a job to the end of a partition and returns it with its
 // assigned id and sequence. It is durable when it returns: the item document
-// exists before the partition's nextSeq advances past it.
+// and partition nextSeq are published in one transaction.
 func (q *Queue) Enqueue(ctx context.Context, partition string, job Job) (Job, error) {
+	return q.enqueue(ctx, partition, job, 0)
+}
+
+// EnqueueAfter appends a job and delays the partition until now+delay. The delay
+// is the partition's due time — the queue is ordered, so a single job cannot be
+// delayed past the ones behind it without breaking that order.
+func (q *Queue) EnqueueAfter(ctx context.Context, partition string, job Job, delay time.Duration) (Job, error) {
+	return q.enqueue(ctx, partition, job, delay)
+}
+
+func (q *Queue) enqueue(ctx context.Context, partition string, job Job, delay time.Duration) (Job, error) {
 	if err := q.validate(partition, job.Kind); err != nil {
 		return Job{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Job{}, err
 	}
-	now := q.opts.Now().UTC()
 	for attempt := 0; attempt < q.opts.Retries; attempt++ {
 		state, version, err := q.readPartition(ctx, partition)
 		if err != nil {
 			return Job{}, err
 		}
+		now := q.opts.Now().UTC()
 		job.Partition = partition
 		job.Seq = state.NextSeq
 		job.Version = 1
@@ -127,23 +138,26 @@ func (q *Queue) Enqueue(ctx context.Context, partition string, job Job) (Job, er
 		if job.EnqueuedAt.IsZero() {
 			job.EnqueuedAt = now
 		}
-		body, err := json.Marshal(job)
-		if err != nil {
-			return Job{}, err
-		}
-		if _, err := q.store.CAS(q.itemPath(partition, job.Seq), "", body); err != nil {
-			if errors.Is(err, ErrStale) {
-				// Another enqueue took this sequence; the state re-read gives the
-				// next one.
-				continue
+		if delay > 0 {
+			due := now.Add(delay)
+			if state.AvailableAt.Before(due) {
+				state.AvailableAt = due
 			}
-			return Job{}, err
 		}
 		state.NextSeq = job.Seq + 1
 		state.Version++
-		if err := q.writePartition(ctx, partition, &state, version); err != nil {
-			// The item is unreserved: drop it so a sequence is never orphaned.
-			_ = q.store.Remove(q.itemPath(partition, job.Seq))
+		itemBody, err := json.Marshal(job)
+		if err != nil {
+			return Job{}, err
+		}
+		stateBody, err := json.Marshal(&state)
+		if err != nil {
+			return Job{}, err
+		}
+		if _, err := q.transact(ctx, []TxOp{
+			{Kind: TxCreate, Path: q.itemPath(partition, job.Seq), Data: itemBody},
+			txWriteOp(q.statePath(partition), version, stateBody),
+		}); err != nil {
 			if errors.Is(err, ErrStale) {
 				continue
 			}
@@ -154,34 +168,22 @@ func (q *Queue) Enqueue(ctx context.Context, partition string, job Job) (Job, er
 	return Job{}, ErrContended
 }
 
-// EnqueueAfter appends a job and delays the partition until now+delay. The delay
-// is the partition's due time — the queue is ordered, so a single job cannot be
-// delayed past the ones behind it without breaking that order.
-func (q *Queue) EnqueueAfter(ctx context.Context, partition string, job Job, delay time.Duration) (Job, error) {
-	enqueued, err := q.Enqueue(ctx, partition, job)
-	if err != nil || delay <= 0 {
-		return enqueued, err
+func txWriteOp(path, expectedVersion string, data []byte) TxOp {
+	if expectedVersion == "" {
+		return TxOp{Kind: TxCreate, Path: path, Data: data}
 	}
-	due := q.opts.Now().UTC().Add(delay)
-	for attempt := 0; attempt < q.opts.Retries; attempt++ {
-		state, version, err := q.readPartition(ctx, partition)
-		if err != nil {
-			return enqueued, err
-		}
-		if !state.AvailableAt.Before(due) {
-			return enqueued, nil
-		}
-		state.AvailableAt = due
-		state.Version++
-		if err := q.writePartition(ctx, partition, &state, version); err != nil {
-			if errors.Is(err, ErrStale) {
-				continue
-			}
-			return enqueued, err
-		}
-		return enqueued, nil
+	return TxOp{Kind: TxPut, Path: path, ExpectedVersion: expectedVersion, Data: data}
+}
+
+func (q *Queue) transact(ctx context.Context, ops []TxOp) ([]TxResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return enqueued, ErrContended
+	transactor, ok := q.store.(Transactor)
+	if !ok {
+		return nil, ErrTransactionUnsupported
+	}
+	return transactor.Transact(ops)
 }
 
 // Claim takes the head of a partition under a lease. It returns ErrNoJob when
@@ -194,7 +196,6 @@ func (q *Queue) Claim(ctx context.Context, partition, owner string) (Job, error)
 	if err := ctx.Err(); err != nil {
 		return Job{}, err
 	}
-	bumped := false
 	for attempt := 0; attempt < q.opts.Retries; attempt++ {
 		state, version, err := q.readPartition(ctx, partition)
 		if err != nil {
@@ -215,25 +216,35 @@ func (q *Queue) Claim(ctx context.Context, partition, owner string) (Job, error)
 			return Job{}, err
 		}
 		job.Partition = partition
-		if !bumped {
-			job.Attempts++
-			bumped = true
-			if job.MaxAttempts > 0 && job.Attempts > job.MaxAttempts {
-				if err := q.deadLetter(ctx, partition, job, "attempts-exhausted", job.LastError); err != nil {
-					return Job{}, err
-				}
-				return Job{}, ErrNoJob
+		job.Attempts++
+		if job.MaxAttempts > 0 && job.Attempts > job.MaxAttempts {
+			ops, err := q.deadLetterOps(ctx, partition, &state, version, itemVersion, job, "attempts-exhausted", job.LastError)
+			if err != nil {
+				return Job{}, err
 			}
-			if err := q.writeItem(ctx, partition, job, itemVersion); err != nil {
+			if _, err := q.transact(ctx, ops); err != nil {
 				if errors.Is(err, ErrStale) {
 					continue
 				}
 				return Job{}, err
 			}
+			return Job{}, ErrNoJob
+		}
+		job.Version++
+		itemBody, err := json.Marshal(job)
+		if err != nil {
+			return Job{}, err
 		}
 		state.setLease(Lease{ID: job.ID, Seq: job.Seq, Owner: owner, LeaseUntil: now.Add(q.opts.TTL)})
 		state.Version++
-		if err := q.writePartition(ctx, partition, &state, version); err != nil {
+		stateBody, err := json.Marshal(&state)
+		if err != nil {
+			return Job{}, err
+		}
+		if _, err := q.transact(ctx, []TxOp{
+			txWriteOp(q.itemPath(partition, job.Seq), itemVersion, itemBody),
+			txWriteOp(q.statePath(partition), version, stateBody),
+		}); err != nil {
 			if errors.Is(err, ErrStale) {
 				continue
 			}
@@ -248,54 +259,113 @@ func (q *Queue) Claim(ctx context.Context, partition, owner string) (Job, error)
 // refused with ErrLeaseLost when this worker no longer holds the claim, so a
 // slow attempt cannot overwrite a newer one.
 func (q *Queue) Ack(ctx context.Context, partition string, job Job, owner string) error {
-	state, version, err := q.readPartition(ctx, partition)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		state, version, err := q.readPartition(ctx, partition)
+		if err != nil {
+			return err
+		}
+		if err := q.requireLease(&state, job, owner); err != nil {
+			return err
+		}
+		_, itemVersion, err := q.readItem(ctx, partition, job.Seq)
+		if err != nil {
+			return err
+		}
+		state.clearLease(job.Seq)
+		if state.HeadSeq == job.Seq {
+			state.HeadSeq = job.Seq + 1
+		}
+		state.Version++
+		stateBody, err := json.Marshal(&state)
+		if err != nil {
+			return err
+		}
+		if _, err := q.transact(ctx, []TxOp{
+			txWriteOp(q.statePath(partition), version, stateBody),
+			{Kind: TxDelete, Path: q.itemPath(partition, job.Seq), ExpectedVersion: itemVersion},
+		}); err != nil {
+			if errors.Is(err, ErrStale) {
+				continue
+			}
+			return err
+		}
+		return nil
 	}
-	if err := q.requireLease(&state, job, owner); err != nil {
-		return err
-	}
-	state.clearLease(job.Seq)
-	if state.HeadSeq == job.Seq {
-		state.HeadSeq = job.Seq + 1
-	}
-	state.Version++
-	if err := q.writePartition(ctx, partition, &state, version); err != nil {
-		return err
-	}
-	return q.store.Remove(q.itemPath(partition, job.Seq))
+	return ErrContended
 }
 
 // Retry releases a claim without settling it. A retryable failure keeps the
 // job's position and sets a due time; a non-retryable one, or one past the
 // attempt limit, moves the job to the dead-letter document.
 func (q *Queue) Retry(ctx context.Context, partition string, job Job, owner, reason string, retryable bool) error {
-	state, version, err := q.readPartition(ctx, partition)
-	if err != nil {
-		return err
-	}
-	if err := q.requireLease(&state, job, owner); err != nil {
-		return err
-	}
 	if !retryable || (job.MaxAttempts > 0 && job.Attempts >= job.MaxAttempts) {
 		if reason == "" {
 			reason = "non-retryable"
 		}
-		return q.deadLetter(ctx, partition, &job, reason, job.LastError)
-	}
-	state.clearLease(job.Seq)
-	state.AvailableAt = q.opts.Now().UTC().Add(q.backoff(job.Attempts))
-	state.Version++
-	if err := q.writePartition(ctx, partition, &state, version); err != nil {
-		return err
-	}
-	if job.LastError != "" {
-		if current, itemVersion, err := q.readItem(ctx, partition, job.Seq); err == nil {
-			current.LastError = job.LastError
-			_ = q.writeItem(ctx, partition, current, itemVersion)
+		for attempt := 0; attempt < q.opts.Retries; attempt++ {
+			state, version, err := q.readPartition(ctx, partition)
+			if err != nil {
+				return err
+			}
+			if err := q.requireLease(&state, job, owner); err != nil {
+				return err
+			}
+			_, itemVersion, err := q.readItem(ctx, partition, job.Seq)
+			if err != nil {
+				return err
+			}
+			ops, err := q.deadLetterOps(ctx, partition, &state, version, itemVersion, &job, reason, job.LastError)
+			if err != nil {
+				return err
+			}
+			if _, err := q.transact(ctx, ops); err != nil {
+				if errors.Is(err, ErrStale) {
+					continue
+				}
+				return err
+			}
+			return nil
 		}
+		return ErrContended
 	}
-	return nil
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		state, version, err := q.readPartition(ctx, partition)
+		if err != nil {
+			return err
+		}
+		if err := q.requireLease(&state, job, owner); err != nil {
+			return err
+		}
+		state.clearLease(job.Seq)
+		state.AvailableAt = q.opts.Now().UTC().Add(q.backoff(job.Attempts))
+		state.Version++
+		stateBody, err := json.Marshal(&state)
+		if err != nil {
+			return err
+		}
+		ops := []TxOp{txWriteOp(q.statePath(partition), version, stateBody)}
+		if job.LastError != "" {
+			current, itemVersion, err := q.readItem(ctx, partition, job.Seq)
+			if err != nil {
+				return err
+			}
+			current.LastError = job.LastError
+			current.Version++
+			itemBody, err := json.Marshal(current)
+			if err != nil {
+				return err
+			}
+			ops = append(ops, txWriteOp(q.itemPath(partition, job.Seq), itemVersion, itemBody))
+		}
+		if _, err := q.transact(ctx, ops); err != nil {
+			if errors.Is(err, ErrStale) {
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return ErrContended
 }
 
 // Release gives a claim back without settling it. It is what a worker does when
@@ -303,94 +373,161 @@ func (q *Queue) Retry(ctx context.Context, partition string, job Job, owner, rea
 // the job is claimable immediately, with no backoff. The claim still counts as an
 // attempt, because the handler did start.
 func (q *Queue) Release(ctx context.Context, partition string, job Job, owner string) error {
-	state, version, err := q.readPartition(ctx, partition)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		state, version, err := q.readPartition(ctx, partition)
+		if err != nil {
+			return err
+		}
+		if err := q.requireLease(&state, job, owner); err != nil {
+			return err
+		}
+		state.clearLease(job.Seq)
+		state.AvailableAt = time.Time{}
+		state.Version++
+		stateBody, err := json.Marshal(&state)
+		if err != nil {
+			return err
+		}
+		if _, err := q.transact(ctx, []TxOp{txWriteOp(q.statePath(partition), version, stateBody)}); err != nil {
+			if errors.Is(err, ErrStale) {
+				continue
+			}
+			return err
+		}
+		return nil
 	}
-	if err := q.requireLease(&state, job, owner); err != nil {
-		return err
-	}
-	state.clearLease(job.Seq)
-	state.AvailableAt = time.Time{}
-	state.Version++
-	return q.writePartition(ctx, partition, &state, version)
+	return ErrContended
 }
 
 // Peek returns the queued jobs of a partition in order, without claiming them.
 func (q *Queue) Peek(ctx context.Context, partition string) ([]Job, error) {
-	state, _, err := q.readPartition(ctx, partition)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	jobs := make([]Job, 0, state.NextSeq-state.HeadSeq)
-	for seq := state.HeadSeq; seq < state.NextSeq; seq++ {
-		job, _, err := q.readItem(ctx, partition, seq)
+	missing := false
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		state, version, err := q.readPartition(ctx, partition)
 		if err != nil {
 			return nil, err
 		}
-		jobs = append(jobs, *job)
+		if version == "" || state.HeadSeq >= state.NextSeq {
+			return []Job{}, nil
+		}
+		ops := make([]TxOp, 0, 1+int(state.NextSeq-state.HeadSeq))
+		ops = append(ops, TxOp{Kind: TxGet, Path: q.statePath(partition), ExpectedVersion: version})
+		for seq := state.HeadSeq; seq < state.NextSeq; seq++ {
+			ops = append(ops, TxOp{Kind: TxGet, Path: q.itemPath(partition, seq)})
+		}
+		results, err := q.transact(ctx, ops)
+		if err != nil {
+			if errors.Is(err, ErrDocumentAbsent) {
+				missing = true
+				continue
+			}
+			if errors.Is(err, ErrStale) {
+				missing = false
+				continue
+			}
+			return nil, err
+		}
+		jobs := make([]Job, 0, len(results)-1)
+		for i := 1; i < len(results); i++ {
+			var job Job
+			if err := json.Unmarshal(results[i].Data, &job); err != nil {
+				return nil, fmt.Errorf("%w: %s seq %d: %v", ErrCorrupt, partition, state.HeadSeq+uint64(i-1), err)
+			}
+			jobs = append(jobs, job)
+		}
+		return jobs, nil
 	}
-	return jobs, nil
+	if missing {
+		return nil, fmt.Errorf("%w: %s has a missing item in its queue range", ErrCorrupt, partition)
+	}
+	return nil, ErrContended
 }
 
 // TTL is the claim lifetime this queue grants.
 func (q *Queue) TTL() time.Duration { return q.opts.TTL }
 
 // Requeue moves a dead-lettered job back to the tail of its partition with a
-// fresh attempt budget. The dead-letter record is removed only after the enqueue
-// succeeds, so a failure here cannot lose the job.
+// fresh attempt budget. The new item, partition nextSeq and dead-letter removal
+// are one transaction, so a failure cannot duplicate or lose the job.
 func (q *Queue) Requeue(ctx context.Context, partition string, seq uint64) (Job, error) {
-	letter, version, err := q.readDeadLetter(ctx, partition)
-	if err != nil {
+	if err := q.validate(partition, "x"); err != nil {
 		return Job{}, err
 	}
-	index := -1
-	for i, item := range letter.Items {
-		if item.Seq == seq {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		return Job{}, fmt.Errorf("%w: no dead letter at %s seq %d", ErrNoJob, partition, seq)
-	}
-	item := letter.Items[index]
-	job, err := q.Enqueue(ctx, partition, Job{
-		Kind:           item.Kind,
-		Payload:        item.Payload,
-		IdempotencyKey: item.IdempotencyKey,
-		MaxAttempts:    q.opts.MaxAttempts,
-	})
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return Job{}, err
 	}
 	for attempt := 0; attempt < q.opts.Retries; attempt++ {
-		current, currentVersion, err := q.readDeadLetter(ctx, partition)
+		letter, letterVersion, err := q.readDeadLetter(ctx, partition)
 		if err != nil {
-			return job, err
+			return Job{}, err
 		}
-		kept := current.Items[:0]
-		for _, existing := range current.Items {
+		index := -1
+		for i, item := range letter.Items {
+			if item.Seq == seq {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			return Job{}, fmt.Errorf("%w: no dead letter at %s seq %d", ErrNoJob, partition, seq)
+		}
+		item := letter.Items[index]
+		if err := q.validate(partition, item.Kind); err != nil {
+			return Job{}, err
+		}
+		state, stateVersion, err := q.readPartition(ctx, partition)
+		if err != nil {
+			return Job{}, err
+		}
+		job := Job{
+			Version:        1,
+			Partition:      partition,
+			Seq:            state.NextSeq,
+			Kind:           item.Kind,
+			Payload:        item.Payload,
+			IdempotencyKey: item.IdempotencyKey,
+			MaxAttempts:    q.opts.MaxAttempts,
+			EnqueuedAt:     q.opts.Now().UTC(),
+		}
+		job.ID = newID(partition, job.Seq)
+		state.NextSeq = job.Seq + 1
+		state.Version++
+		kept := make([]DeadLetterItem, 0, len(letter.Items)-1)
+		for _, existing := range letter.Items {
 			if existing.Seq != seq || existing.ID != item.ID {
 				kept = append(kept, existing)
 			}
 		}
-		current.Items = kept
-		current.Version++
-		body, err := json.Marshal(current)
+		letter.Items = kept
+		letter.Version++
+		itemBody, err := json.Marshal(job)
 		if err != nil {
-			return job, err
+			return Job{}, err
 		}
-		if _, err := q.store.CAS(q.deadLetterPath(partition), currentVersion, body); err != nil {
+		stateBody, err := json.Marshal(&state)
+		if err != nil {
+			return Job{}, err
+		}
+		letterBody, err := json.Marshal(letter)
+		if err != nil {
+			return Job{}, err
+		}
+		if _, err := q.transact(ctx, []TxOp{
+			{Kind: TxCreate, Path: q.itemPath(partition, job.Seq), Data: itemBody},
+			txWriteOp(q.statePath(partition), stateVersion, stateBody),
+			txWriteOp(q.deadLetterPath(partition), letterVersion, letterBody),
+		}); err != nil {
 			if errors.Is(err, ErrStale) {
 				continue
 			}
-			return job, err
+			return Job{}, err
 		}
 		return job, nil
 	}
-	_ = version
-	return job, ErrContended
+	return Job{}, ErrContended
 }
 
 // Status is what a supervisor reads.
@@ -410,31 +547,83 @@ type Status struct {
 	DeadLetter int `json:"deadLetter"`
 }
 
-// Status reports one partition.
+// Status reports one partition from a consistent multi-document snapshot.
 func (q *Queue) Status(ctx context.Context, partition string) (Status, error) {
-	state, _, err := q.readPartition(ctx, partition)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return Status{}, err
 	}
-	status := Status{Partition: partition, Depth: int(state.NextSeq - state.HeadSeq), AvailableAt: state.AvailableAt}
-	now := q.opts.Now().UTC()
-	for _, lease := range state.Inflight {
-		if now.Before(lease.LeaseUntil) {
-			status.Inflight++
-			if lease.LeaseUntil.Sub(now) <= time.Minute {
-				status.LeasesExpiring++
+	missing := false
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		state, version, err := q.readPartition(ctx, partition)
+		if err != nil {
+			return Status{}, err
+		}
+		if version == "" {
+			letter, _, err := q.readDeadLetter(ctx, partition)
+			if err != nil {
+				return Status{}, err
+			}
+			return Status{Partition: partition, DeadLetter: len(letter.Items)}, nil
+		}
+		letter, letterVersion, err := q.readDeadLetter(ctx, partition)
+		if err != nil {
+			return Status{}, err
+		}
+		ops := []TxOp{{Kind: TxGet, Path: q.statePath(partition), ExpectedVersion: version}}
+		headIndex := -1
+		if state.HeadSeq < state.NextSeq {
+			headIndex = len(ops)
+			ops = append(ops, TxOp{Kind: TxGet, Path: q.itemPath(partition, state.HeadSeq)})
+		}
+		letterIndex := -1
+		if letterVersion != "" {
+			letterIndex = len(ops)
+			ops = append(ops, TxOp{Kind: TxGet, Path: q.deadLetterPath(partition), ExpectedVersion: letterVersion})
+		}
+		results, err := q.transact(ctx, ops)
+		if err != nil {
+			if errors.Is(err, ErrStale) {
+				missing = false
+				continue
+			}
+			if errors.Is(err, ErrDocumentAbsent) {
+				missing = true
+				continue
+			}
+			return Status{}, err
+		}
+		depth := int(state.NextSeq - state.HeadSeq)
+		deadLetters := len(letter.Items)
+		if letterIndex >= 0 {
+			var snapshot DeadLetter
+			if err := json.Unmarshal(results[letterIndex].Data, &snapshot); err != nil {
+				return Status{}, fmt.Errorf("%w: %s dead-letter snapshot: %v", ErrCorrupt, partition, err)
+			}
+			deadLetters = len(snapshot.Items)
+		}
+		status := Status{Partition: partition, Depth: depth, AvailableAt: state.AvailableAt, DeadLetter: deadLetters}
+		now := q.opts.Now().UTC()
+		for _, lease := range state.Inflight {
+			if now.Before(lease.LeaseUntil) {
+				status.Inflight++
+				if lease.LeaseUntil.Sub(now) <= time.Minute {
+					status.LeasesExpiring++
+				}
 			}
 		}
-	}
-	if state.HeadSeq < state.NextSeq {
-		if job, _, err := q.readItem(ctx, partition, state.HeadSeq); err == nil {
+		if headIndex >= 0 {
+			var job Job
+			if err := json.Unmarshal(results[headIndex].Data, &job); err != nil {
+				return Status{}, fmt.Errorf("%w: %s head item: %v", ErrCorrupt, partition, err)
+			}
 			status.OldestEnqueuedAt = job.EnqueuedAt
 		}
+		return status, nil
 	}
-	if letter, _, err := q.readDeadLetter(ctx, partition); err == nil {
-		status.DeadLetter = len(letter.Items)
+	if missing {
+		return Status{}, fmt.Errorf("%w: %s has a missing item in its queue range", ErrCorrupt, partition)
 	}
-	return status, nil
+	return Status{}, ErrContended
 }
 
 // DeadLetters returns the abandoned jobs of a partition.
@@ -446,67 +635,53 @@ func (q *Queue) DeadLetters(ctx context.Context, partition string) ([]DeadLetter
 	return append([]DeadLetterItem(nil), letter.Items...), nil
 }
 
-// deadLetter moves a job out of the queue: it is appended to the dead-letter
-// document first, so a crash can duplicate the record but never lose it, then
-// the head advances past it.
-func (q *Queue) deadLetter(ctx context.Context, partition string, job *Job, reason, lastError string) error {
-	item := DeadLetterItem{
+// deadLetterOps builds one transaction that records the dead letter, advances
+// the partition head, and removes the item.
+func (q *Queue) deadLetterOps(ctx context.Context, partition string, state *Partition, stateVersion, itemVersion string, job *Job, reason, lastError string) ([]TxOp, error) {
+	if state.HeadSeq != job.Seq {
+		return nil, fmt.Errorf("%w: %s head is %d, job is %d", ErrCorrupt, partition, state.HeadSeq, job.Seq)
+	}
+	if itemVersion == "" {
+		return nil, fmt.Errorf("%w: %s seq %d has no item version", ErrCorrupt, partition, job.Seq)
+	}
+	letter, letterVersion, err := q.readDeadLetter(ctx, partition)
+	if err != nil {
+		return nil, err
+	}
+	entry := DeadLetterItem{
 		ID: job.ID, Seq: job.Seq, Kind: job.Kind, Payload: job.Payload,
 		Attempts: job.Attempts, IdempotencyKey: job.IdempotencyKey,
 		Reason: reason, LastError: lastError, At: q.opts.Now().UTC(),
 	}
-	if err := q.appendDeadLetter(ctx, partition, item); err != nil {
-		return err
+	found := false
+	for _, existing := range letter.Items {
+		if existing.ID == entry.ID && existing.Seq == entry.Seq {
+			found = true
+			break
+		}
 	}
-	for attempt := 0; attempt < q.opts.Retries; attempt++ {
-		state, version, err := q.readPartition(ctx, partition)
-		if err != nil {
-			return err
-		}
-		if state.HeadSeq != job.Seq {
-			// Someone else advanced it; the record is already written.
-			return nil
-		}
-		state.clearLease(job.Seq)
-		state.HeadSeq = job.Seq + 1
-		state.Version++
-		if err := q.writePartition(ctx, partition, &state, version); err != nil {
-			if errors.Is(err, ErrStale) {
-				continue
-			}
-			return err
-		}
-		return q.store.Remove(q.itemPath(partition, job.Seq))
-	}
-	return ErrContended
-}
-
-func (q *Queue) appendDeadLetter(ctx context.Context, partition string, item DeadLetterItem) error {
-	for attempt := 0; attempt < q.opts.Retries; attempt++ {
-		letter, version, err := q.readDeadLetter(ctx, partition)
-		if err != nil {
-			return err
-		}
-		for _, existing := range letter.Items {
-			if existing.ID == item.ID && existing.Seq == item.Seq {
-				return nil
-			}
-		}
+	ops := make([]TxOp, 0, 3)
+	if !found {
 		letter.Version++
-		letter.Items = append(letter.Items, item)
-		body, err := json.Marshal(letter)
+		letter.Items = append(letter.Items, entry)
+		letterBody, err := json.Marshal(letter)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if _, err := q.store.CAS(q.deadLetterPath(partition), version, body); err != nil {
-			if errors.Is(err, ErrStale) {
-				continue
-			}
-			return err
-		}
-		return nil
+		ops = append(ops, txWriteOp(q.deadLetterPath(partition), letterVersion, letterBody))
 	}
-	return ErrContended
+	state.clearLease(job.Seq)
+	state.HeadSeq = job.Seq + 1
+	state.Version++
+	stateBody, err := json.Marshal(state)
+	if err != nil {
+		return nil, err
+	}
+	ops = append(ops,
+		txWriteOp(q.statePath(partition), stateVersion, stateBody),
+		TxOp{Kind: TxDelete, Path: q.itemPath(partition, job.Seq), ExpectedVersion: itemVersion},
+	)
+	return ops, nil
 }
 
 func (q *Queue) requireLease(state *Partition, job Job, owner string) error {
@@ -559,18 +734,6 @@ func (q *Queue) readPartition(ctx context.Context, partition string) (Partition,
 	return state, version, nil
 }
 
-func (q *Queue) writePartition(ctx context.Context, partition string, state *Partition, version string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	body, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	_, err = q.store.CAS(q.statePath(partition), version, body)
-	return err
-}
-
 func (q *Queue) readItem(ctx context.Context, partition string, seq uint64) (*Job, string, error) {
 	data, version, err := q.store.Read(q.itemPath(partition, seq))
 	if err != nil {
@@ -584,19 +747,6 @@ func (q *Queue) readItem(ctx context.Context, partition string, seq uint64) (*Jo
 		return nil, "", fmt.Errorf("%w: %s seq %d: %v", ErrCorrupt, partition, seq, err)
 	}
 	return &job, version, nil
-}
-
-func (q *Queue) writeItem(ctx context.Context, partition string, job *Job, version string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	job.Version++
-	body, err := json.Marshal(job)
-	if err != nil {
-		return err
-	}
-	_, err = q.store.CAS(q.itemPath(partition, job.Seq), version, body)
-	return err
 }
 
 func (q *Queue) readDeadLetter(ctx context.Context, partition string) (DeadLetter, string, error) {

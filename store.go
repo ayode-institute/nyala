@@ -20,6 +20,15 @@ var ErrStale = errors.New("nyala: document version is stale")
 // job is not yet due, or the head is held under a live lease.
 var ErrNoJob = errors.New("nyala: nothing claimable")
 
+// ErrDocumentAbsent reports that a transaction Get found no document. Store.Read
+// represents absence as (nil, "", nil); a transaction read is strict so a
+// missing document inside a planned batch cannot silently pass.
+var ErrDocumentAbsent = errors.New("nyala: document is absent")
+
+// ErrTransactionUnsupported reports a Store that cannot execute an atomic
+// multi-document transaction.
+var ErrTransactionUnsupported = errors.New("nyala: store does not support transactions")
+
 // Store is the durable surface the queue needs. Every mutation that matters to
 // ordering is a compare-and-swap, so two workers can never both win a claim.
 type Store interface {
@@ -35,6 +44,44 @@ type Store interface {
 	List(dir string) ([]string, error)
 	// Remove deletes a document. Removing an absent document is not an error.
 	Remove(path string) error
+}
+
+// TxOpKind identifies one operation in an atomic transaction batch.
+type TxOpKind string
+
+const (
+	// TxGet reads an existing document and its version.
+	TxGet TxOpKind = "get"
+	// TxCreate creates a document; it fails with ErrStale if it exists.
+	TxCreate TxOpKind = "create"
+	// TxPut replaces an existing document at the expected version.
+	TxPut TxOpKind = "put"
+	// TxDelete removes an existing document at the expected version.
+	TxDelete TxOpKind = "delete"
+)
+
+// TxOp is one operation inside a transaction batch. Every existing-document
+// write or delete carries the version the caller read; create requires an empty
+// ExpectedVersion. An empty expected version on put or delete is rejected.
+type TxOp struct {
+	Kind            TxOpKind
+	Path            string
+	ExpectedVersion string
+	Data            []byte
+}
+
+// TxResult is the ordered result of one transaction operation.
+type TxResult struct {
+	Data    []byte
+	Version string
+}
+
+// Transactor is implemented by stores that can apply a batch of document
+// operations atomically: every operation succeeds, or none takes effect. A
+// version conflict returns ErrStale; a transaction Get on a missing document
+// returns ErrDocumentAbsent.
+type Transactor interface {
+	Transact(ops []TxOp) ([]TxResult, error)
 }
 
 // Lease is one in-flight claim on a partition's head.

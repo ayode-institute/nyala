@@ -18,9 +18,10 @@ of every participant.
 | Path | What lives there |
 |---|---|
 | `cmd/nyala` | the command surface: enqueue, peek, work, status and dead-letter operations |
-| `queue.go`, `store.go` | queue ordering, claims, retries and the store contract |
+| `queue.go`, `store.go` | queue ordering, claims, retries, transactions and the store contract |
 | `worker.go` | handler registry and execution |
-| `sassaby.go` | the Sassaby store adapter |
+| `sassaby.go`, `sassaby_control.go` | the Sassaby mount and control-socket transaction adapter |
+| `repair.go` | legacy orphan/stale item inspection and repair |
 | `SEMANTICS.md` | the normative rules, each naming its test |
 | `ARCHITECTURE.md` | the design and its boundaries |
 
@@ -32,6 +33,7 @@ of every participant.
 | `make test` | the race-enabled tests |
 | `make build` | the binary builds at `bin/nyala` |
 | `make install` | the installer contract |
+| `nyala repair` | legacy orphan/stale item reporting and optional cleanup |
 
 ## Environment
 
@@ -42,7 +44,7 @@ needs a store uses an in-memory or temporary fixture.
 
 - `SEMANTICS.md` is normative; code follows it.
 - A test without a rule is a habit; a rule without a test is a wish.
-- Compare-and-swap is the only synchronisation primitive.
+- Version-checked compare-and-swap and one Sassaby transaction per composite queue transition are the only synchronisation primitives.
 - Handlers are declared, not supplied; a payload never names an executable.
 - No hidden state: everything the queue knows is readable with `peek` or `status`.
 

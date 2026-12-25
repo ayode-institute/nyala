@@ -12,8 +12,9 @@ still survive a crash of every participant.
 
 ```go
 store := nyala.NewMemory() // in-process tests only; not durable
-// On Linux over a mounted Sassaby store:
-// store, err := nyala.OpenSassaby("/mounted/root")
+// On Linux over a mounted Sassaby store with its control socket:
+// store, err := nyala.OpenSassaby("/mounted/root",
+//     nyala.WithControlSocket("/run/user/1000/sassaby.sock"))
 q := nyala.New(store, nyala.WithTTL(time.Minute), nyala.WithMaxAttempts(5))
 
 job, err := q.Enqueue(ctx, "issue:owner/project#4979", nyala.Job{
@@ -38,6 +39,10 @@ err = q.Ack(ctx, "issue:owner/project#4979", claimed, "worker-1")     // ErrLeas
 - **Acks are fenced.** An ack is accepted only from the worker the partition
   still records as the claim's owner; once another worker has re-claimed the
   job, the superseded ack is refused.
+- **Transitions are atomic.** Enqueue, claim, ack, retry/dead-letter, release and
+  requeue use one Sassaby `transact` batch with version preconditions, so a
+  crash or conflict cannot leave an orphan item, stale item, phantom lease,
+  burned attempt or duplicate dead letter.
 - **Drained means empty.** `headSeq == nextSeq` and no unexpired claim — not
   "the worker finished a pass".
 
@@ -86,17 +91,37 @@ transition.
 ## The mounted store's rules
 
 The `@`-prefix, exclusive-create and directory-on-first-write rules are exercised
-by `tests/smoke.sh`; the plain-name `EINVAL` refusal is documented here but not
-asserted by that script.
+by `tests/smoke.sh`; the plain-name refusal is documented here but not asserted
+by that script. Queue writes require a transaction-capable store:
 
 - a document is a **JSONL file named `@…`**; a plain name is refused with `EINVAL`;
 - **creating** a document is an exclusive open of the plain path; a write names the version it read (`<path>=<version>`);
-- a document's **directory is created on first write**, because a partition's directory cannot pre-exist its partition.
+- a document's **directory is created on first write**, because a partition's directory cannot pre-exist its partition;
+- **atomic transitions** use the Sassaby control socket (`--sassaby-socket` or
+  `$SASSABY_SOCKET`), which must be the socket of the daemon serving the mounted
+  store. Without a control socket the CLI refuses to open the queue rather than
+  falling back to non-atomic writes.
 
 `./install.sh && bash tests/smoke.sh` exercises enqueue, a declared handler, the
-dead letter and a CLI requeue against a real store. Set `NYALA_STORE_ROOT` to a
-disposable mounted store: the script uses that variable when set and deletes that
-root on exit, so it must never name a live queue.
+dead letter, a CLI requeue and orphan repair against a real store and its
+Sassaby control socket. Set `NYALA_STORE_ROOT` to a disposable mounted store and
+`SASSABY_SOCKET` to the daemon socket. The script deletes the store root on exit,
+so it must never name a live queue.
+
+### Repairing legacy queues
+
+Older releases could leave an orphan item at or past `nextSeq` (which blocks
+future enqueues for that partition) or stale item documents below `headSeq`.
+`nyala repair` inspects these without changing the store:
+
+```bash
+nyala repair --store-root /mounted/root/_queue --partition board --json
+nyala repair --store-root /mounted/root/_queue --partition board --apply
+```
+
+It removes only out-of-range item documents. Missing in-range items, malformed
+items or an absent partition state are refused and reported as `ErrCorrupt`
+rather than guessed at.
 
 ## Building
 
@@ -106,13 +131,18 @@ make check            # headers, gofmt, vet, race tests
 ```
 
 ```
-nyala enqueue --store-root /mounted --partition issue:o/p#1 --kind announce --payload job.json
-nyala status  --store-root /mounted --json
-nyala work    --store-root /mounted --handlers handlers.json --once
+nyala enqueue --store-root /mounted/_queue --partition issue:o/p#1 --kind announce --payload job.json
+nyala status  --store-root /mounted/_queue --json
+nyala work    --store-root /mounted/_queue --handlers handlers.json --once
+nyala repair  --store-root /mounted/_queue --json
 ```
 
 `--payload` names a local file, or `-` for standard input. `--store-root`
-defaults to `$NYALA_STORE_ROOT`; one or the other is required.
+defaults to `$NYALA_STORE_ROOT` and `--sassaby-socket` to `$SASSABY_SOCKET`; one
+or the other is required for the store root, and the control socket is required
+for transactional queue operations. The socket path is the daemon's
+`--control-socket` path; Nyala maps its store root to the Sassaby-relative prefix
+using the daemon's reported roots.
 
 The handlers file is a JSON array of
 `{"kind": …, "program": …, "args": […], "ttlSeconds": …, "maxAttempts": …, "env": ["KEY=value"]}`.

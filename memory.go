@@ -105,3 +105,82 @@ func (m *Memory) Remove(path string) error {
 	delete(m.docs, path)
 	return nil
 }
+
+// Transact applies an ordered transaction batch atomically. All preconditions
+// are validated against a staged view first; a failure leaves Memory unchanged.
+func (m *Memory) Transact(ops []TxOp) ([]TxResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	overlay := map[string]*memoryDoc{}
+	nextSeq := m.seq
+	current := func(path string) (memoryDoc, bool) {
+		if doc, ok := overlay[path]; ok {
+			if doc == nil {
+				return memoryDoc{}, false
+			}
+			return *doc, true
+		}
+		doc, ok := m.docs[path]
+		return doc, ok
+	}
+	results := make([]TxResult, len(ops))
+	for i, op := range ops {
+		doc, exists := current(op.Path)
+		version := ""
+		if exists {
+			version = strconv.FormatInt(doc.version, 10)
+		}
+		switch op.Kind {
+		case TxGet:
+			if op.ExpectedVersion != "" && (!exists || op.ExpectedVersion != version) {
+				return nil, fmt.Errorf("%w: %s", ErrStale, op.Path)
+			}
+			if !exists {
+				return nil, fmt.Errorf("%w: %s", ErrDocumentAbsent, op.Path)
+			}
+			results[i] = TxResult{Data: append([]byte(nil), doc.data...), Version: version}
+		case TxCreate:
+			if op.ExpectedVersion != "" {
+				return nil, fmt.Errorf("%w: create %s must not carry a version", ErrStale, op.Path)
+			}
+			if exists {
+				return nil, fmt.Errorf("%w: %s", ErrStale, op.Path)
+			}
+			nextSeq++
+			next := memoryDoc{data: append([]byte(nil), op.Data...), version: nextSeq}
+			overlay[op.Path] = &next
+			results[i] = TxResult{Version: strconv.FormatInt(nextSeq, 10)}
+		case TxPut:
+			if op.ExpectedVersion == "" {
+				return nil, fmt.Errorf("%w: put %s requires a version", ErrStale, op.Path)
+			}
+			if !exists || op.ExpectedVersion != version {
+				return nil, fmt.Errorf("%w: %s", ErrStale, op.Path)
+			}
+			nextSeq++
+			next := memoryDoc{data: append([]byte(nil), op.Data...), version: nextSeq}
+			overlay[op.Path] = &next
+			results[i] = TxResult{Version: strconv.FormatInt(nextSeq, 10)}
+		case TxDelete:
+			if op.ExpectedVersion == "" {
+				return nil, fmt.Errorf("%w: delete %s requires a version", ErrStale, op.Path)
+			}
+			if !exists || op.ExpectedVersion != version {
+				return nil, fmt.Errorf("%w: %s", ErrStale, op.Path)
+			}
+			overlay[op.Path] = nil
+			results[i] = TxResult{Version: version}
+		default:
+			return nil, fmt.Errorf("%w: unknown transaction operation %q", ErrStale, op.Kind)
+		}
+	}
+	for path, doc := range overlay {
+		if doc == nil {
+			delete(m.docs, path)
+			continue
+		}
+		m.docs[path] = *doc
+	}
+	m.seq = nextSeq
+	return results, nil
+}

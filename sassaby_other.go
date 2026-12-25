@@ -15,6 +15,6 @@ var ErrNotMounted = errors.New("nyala: the root is not a mounted store")
 
 // OpenSassaby is unavailable off Linux: the mounted store is a FUSE filesystem
 // and its compare-and-swap is the filesystem's own.
-func OpenSassaby(root string) (Store, error) {
+func OpenSassaby(root string, options ...SassabyOption) (Store, error) {
 	return nil, ErrNotMounted
 }
