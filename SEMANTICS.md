@@ -34,6 +34,13 @@ by not calling, not by cancelling a store operation: the store has no context of
 its own.
 `TestS6StoreHonoursCancelledContext`
 
+**S7 — a transaction batch is atomic and version-checked.** A batch of document
+gets, creates, puts and deletes either commits every operation or changes
+nothing; existing-document writes and deletes require the version the caller
+read, and a stale or duplicate create fails with `ErrStale`. Reads inside a batch
+see earlier writes in that batch.
+`TestS7TransactionIsAtomicAndVersionChecked`
+
 ---
 
 ## Queue (M1, implemented)
@@ -73,12 +80,32 @@ dead-letter document with its reason, attempt count and last error.**
 `TestQ6DeadLetterCarriesItsReason`
 
 **Q7 — draining is bounded.** Acking removes the item document and advances
-`headSeq`, so a drained partition's documents do not grow with throughput.
+`headSeq` in one transaction, so a drained partition's documents do not grow with
+throughput.
 `TestQ7DrainedPartitionStaysSmall`
 
 **Q8 — enqueue is durable before it returns.** A job that the caller has seen
 enqueued survives a crash of every participant.
 `TestQ8EnqueueIsDurable`
+
+**Q10 — every composite queue transition is one atomic transaction.** Enqueue
+(including its delay), claim, ack, retry or dead-letter, release and requeue
+publish all changed documents in one transaction or none: a failed or conflicting
+transition leaves no orphan item, stale item, phantom lease, burned attempt or
+duplicate dead-letter record.
+`TestQ10CompositeTransitionsAreAtomic`
+
+**Q11 — legacy unreachable items are repaired without touching live work.** An
+item at or past `nextSeq` is an unpublished orphan and an item below `headSeq` is
+settlement residue; repair reports them, deletes them only with `--apply`, and
+refuses missing in-range items, malformed items or an absent partition state.
+`TestQ11RepairRemovesOnlyUnreachableItems`
+
+**Q12 — peeks and status use a transaction snapshot.** `Peek` and `Status` read
+the partition document and its dependent item/dead-letter documents through one
+version-guarded transaction snapshot (retrying when the snapshot moved), so they
+do not mix independently opened documents from different transitions.
+`TestQ12PeekAndStatusUseAtomicSnapshots`
 
 ---
 

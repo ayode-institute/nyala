@@ -26,7 +26,7 @@ func withMemoryStore(t *testing.T) {
 	// One store for the whole test: separate CLI invocations are separate
 	// processes in reality and must see the same durable state.
 	store := nyala.NewMemory()
-	openStore = func(string) (nyala.Store, error) { return store, nil }
+	openStore = func(string, ...nyala.SassabyOption) (nyala.Store, error) { return store, nil }
 	t.Cleanup(func() { openStore = previous })
 }
 
@@ -134,5 +134,41 @@ func TestCLIDeadLetterAndRequeue(t *testing.T) {
 	}
 	if out, _ := capture(t, "peek", "--store-root", "/unused", "--partition", "p", "--dlq", "--json"); strings.Contains(out, "no handler declared") {
 		t.Fatalf("the dead letter survived the requeue: %q", out)
+	}
+}
+
+func TestCLIRepairReportsAndAppliesOrphans(t *testing.T) {
+	store := nyala.NewMemory()
+	previous := openStore
+	openStore = func(string, ...nyala.SassabyOption) (nyala.Store, error) { return store, nil }
+	t.Cleanup(func() { openStore = previous })
+	if _, err := store.CAS("queue/p/@state", "", []byte(`{"version":1,"headSeq":2,"nextSeq":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CAS("queue/p/@0000000000000001", "", []byte(`{"id":"old","seq":1,"kind":"work"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CAS("queue/p/@0000000000000002", "", []byte(`{"id":"orphan","seq":2,"kind":"work"}`)); err != nil {
+		t.Fatal(err)
+	}
+	out, err := capture(t, "repair", "--store-root", "/unused", "--partition", "p", "--json")
+	if err != nil {
+		t.Fatalf("repair dry-run error = %v", err)
+	}
+	if !strings.Contains(out, "delete-stale") || !strings.Contains(out, "delete-orphan") || !strings.Contains(out, `"removed": 0`) {
+		t.Fatalf("dry-run report = %q", out)
+	}
+	if data, _, err := store.Read("queue/p/@0000000000000002"); err != nil || data == nil {
+		t.Fatalf("dry-run removed orphan: %q %v", data, err)
+	}
+	out, err = capture(t, "repair", "--store-root", "/unused", "--partition", "p", "--apply", "--json")
+	if err != nil {
+		t.Fatalf("repair apply error = %v", err)
+	}
+	if !strings.Contains(out, `"removed": 2`) {
+		t.Fatalf("apply report = %q", out)
+	}
+	if data, _, _ := store.Read("queue/p/@0000000000000002"); data != nil {
+		t.Fatalf("orphan survived apply: %q", data)
 	}
 }

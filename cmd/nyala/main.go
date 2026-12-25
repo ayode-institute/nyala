@@ -32,14 +32,18 @@ usage:
   nyala work    [--concurrency N] [--once] [--partitions P1,P2] --handlers FILE
                 [--store-root DIR]
   nyala dlq     retry --partition P --seq N [--store-root DIR]
+  nyala repair  [--partition P] [--json] [--apply] [--store-root DIR]
 
-A store is required: --store-root names a mounted document store. The queue and
+A store is required: --store-root names a mounted document store and
+--sassaby-socket (or $SASSABY_SOCKET) names its control socket. The queue and
 its dead letters live there, so nothing is remembered between invocations.
 `
 
 // openStore is a variable so a test can substitute an in-memory store: the CLI
 // contract is the flag surface and the behaviour, not the backend.
-var openStore = func(root string) (nyala.Store, error) { return nyala.OpenSassaby(root) }
+var openStore = func(root string, options ...nyala.SassabyOption) (nyala.Store, error) {
+	return nyala.OpenSassaby(root, options...)
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -64,6 +68,8 @@ func run(args []string) error {
 		return runWork(args[1:])
 	case "dlq":
 		return runDLQ(args[1:])
+	case "repair":
+		return runRepair(args[1:])
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		return nil
@@ -75,13 +81,15 @@ func run(args []string) error {
 
 // queueFlags are the flags every subcommand shares.
 type queueFlags struct {
-	storeRoot string
-	partition string
+	storeRoot     string
+	sassabySocket string
+	partition     string
 }
 
 func bind(fs *flag.FlagSet, storeOnly bool) *queueFlags {
 	values := &queueFlags{}
 	fs.StringVar(&values.storeRoot, "store-root", os.Getenv("NYALA_STORE_ROOT"), "mounted document store root (or $NYALA_STORE_ROOT)")
+	fs.StringVar(&values.sassabySocket, "sassaby-socket", os.Getenv("SASSABY_SOCKET"), "Sassaby control socket (or $SASSABY_SOCKET)")
 	if !storeOnly {
 		fs.StringVar(&values.partition, "partition", "", "partition name")
 	}
@@ -93,9 +101,16 @@ func openQueue(fs *flag.FlagSet, values *queueFlags, options ...nyala.Option) (*
 		fs.Usage()
 		return nil, fmt.Errorf("--store-root is required (or set NYALA_STORE_ROOT)")
 	}
-	store, err := openStore(values.storeRoot)
+	storeOptions := []nyala.SassabyOption{}
+	if strings.TrimSpace(values.sassabySocket) != "" {
+		storeOptions = append(storeOptions, nyala.WithControlSocket(values.sassabySocket))
+	}
+	store, err := openStore(values.storeRoot, storeOptions...)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := store.(nyala.Transactor); !ok {
+		return nil, fmt.Errorf("%w: pass --sassaby-socket or set SASSABY_SOCKET", nyala.ErrTransactionUnsupported)
 	}
 	return nyala.New(store, options...), nil
 }
@@ -312,6 +327,43 @@ func runDLQ(args []string) error {
 		return err
 	}
 	return writeJSON(map[string]any{"partition": job.Partition, "seq": job.Seq, "id": job.ID})
+}
+
+func runRepair(args []string) error {
+	fs := flag.NewFlagSet("repair", flag.ContinueOnError)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	values := bind(fs, false)
+	jsonOut := fs.Bool("json", false, "print the repair report as JSON")
+	apply := fs.Bool("apply", false, "delete reported orphan and stale item documents")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	queue, err := openQueue(fs, values)
+	if err != nil {
+		return err
+	}
+	report, err := queue.Repair(context.Background(), values.partition, *apply)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		if err := writeJSON(report); err != nil {
+			return err
+		}
+	} else {
+		for _, action := range report.Actions {
+			fmt.Printf("%s\tseq=%d\t%s\t%s\treason=%s\n", action.Partition, action.Seq, action.Name, action.Action, action.Reason)
+		}
+		if len(report.Actions) == 0 {
+			fmt.Println("no repair actions")
+		} else {
+			fmt.Printf("actions=%d removed=%d refused=%d apply=%t\n", len(report.Actions), report.Removed, report.Refused, report.Apply)
+		}
+	}
+	if report.Refused > 0 {
+		return fmt.Errorf("%w: repair refused %d unsafe finding(s)", nyala.ErrCorrupt, report.Refused)
+	}
+	return nil
 }
 
 func writeJSON(value any) error {

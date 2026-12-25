@@ -18,9 +18,9 @@ Markdown file that carries the notice uses the HTML comment form above.
    guarantee is a new rule with a test named after it, in the same change.
 2. **A test without a rule is a habit; a rule without a test is a wish.** Every
    rule in SEMANTICS.md names its test, and that test must exist.
-3. **Compare-and-swap is the only synchronisation primitive.** Nothing in this
-   package may assume a lock with liveness. If a design needs one, the design is
-   wrong.
+3. **Version-checked compare-and-swap is the only synchronisation primitive;
+   composite transitions use one Sassaby transaction.** Nothing in this package
+   may assume a lock with liveness. If a design needs one, the design is wrong.
 4. **Bounded by construction.** Any structure that is not drained must justify
    why it cannot grow with throughput. The dead-letter document is the only
    sanctioned exception, and its bound is the failure rate.

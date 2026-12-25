@@ -3,16 +3,17 @@
 ## The problem shape
 
 Work arrives faster than it is done, must be done in order *per thing*, may fail
-and must be retried, and must not be lost when the process doing it dies. The only
-durable store available is a mounted filesystem with atomic replacement, which
-gives compare-and-swap and nothing else — no transactions, no locks with
-liveness, no broker.
+and must be retried, and must not be lost when the process doing it dies. The
+durable store is Sassaby: per-document compare-and-swap over the mounted store,
+plus a local control socket whose `transact` operation applies a version-checked
+multi-document batch atomically with durable redo recovery. There are no locks
+with liveness and no broker.
 
 Everything below is a consequence of those two facts.
 
 ## Documents
 
-Three documents per partition, all mutated by compare-and-swap:
+Three documents per partition, all mutated by version-checked transactions:
 
 ```
 queue/<partition>          { headSeq, nextSeq, availableAt, inflight: [lease] }
@@ -28,29 +29,66 @@ deadletter/<partition>     { items: [deadLetterItem] }
 - Completed jobs are **not** stored here. They belong to the worker's local state
   directory, rotated, and to whatever observability sink is configured.
 
+## Composite transitions and transactions
+
+Every operation that changes more than one document is one Sassaby `transact`
+batch carrying the versions read for each existing document:
+
+- **enqueue / enqueue-after** — create the item at `nextSeq` and create or put
+  the partition with `nextSeq+1` (and `availableAt` when delayed) together.
+- **claim** — increment the item's attempts and put the partition lease in one
+  batch; when attempts are exhausted, append the dead letter, advance `headSeq`
+  and delete the item in one batch.
+- **ack** — advance `headSeq`/clear the lease and delete the item with its
+  expected version in one batch.
+- **retry/dead-letter** — clear the lease and set the partition backoff, plus
+  item `lastError` when present, in one batch; fatal/exhausted retry uses the
+  dead-letter batch above.
+- **release** — clear the lease and partition due time in one partition put.
+- **requeue** — create the new tail item, advance `nextSeq`, and remove the
+  dead-letter entry in one batch.
+
+A stale version or duplicate create fails the whole batch with `ErrStale`; the
+operation re-reads and retries, bounded by `Options.Retries`. No cleanup append,
+delete or compensating write is used. `Peek` and `Status` read a version-guarded
+`transact` snapshot so they never mix independently opened documents from two
+generations.
+
 ## Claiming
 
-A claim is one compare-and-swap on the partition document:
+A claim is one transaction over the partition and item documents:
 
-1. read the partition;
+1. read the partition and its head item;
 2. if `availableAt` is in the future, there is nothing to do;
-3. take the entry at `headSeq`;
-4. it is claimable when it has no lease, or its `leaseUntil` has passed;
-5. swap in the lease (`owner`, `leaseUntil = now + ttl`) and the incremented
-   attempt count on the item document.
+3. the entry at `headSeq` is claimable when it has no lease, or its `leaseUntil`
+   has passed;
+4. in one transaction, increment the item's attempts and swap in the lease
+   (`owner`, `leaseUntil = now + ttl`) on the partition; if attempts are
+   exhausted, instead atomically dead-letter the job, advance `headSeq`, and
+   remove the item.
 
 Two workers racing produce one winner and one `ErrStale`; the loser re-reads.
 Because only the head is ever claimable, order needs no coordination.
 
 ## Settling
 
-- **ack** — swap out the lease and the item document, then advance `headSeq`, and
-  only if this worker still holds the lease. A superseded worker's ack is
-  refused, so a slow attempt cannot overwrite a newer one.
-- **nack(retryable)** — clear the lease, set `availableAt = now + backoff`. The
-  job keeps its position.
-- **nack(fatal)**, or attempts exhausted at claim — move the job to the
-  dead-letter document and advance `headSeq`.
+- **ack** — one transaction clears the lease, advances `headSeq`, and deletes
+  the item only if this worker still holds the lease. A superseded worker's ack
+  is refused, so a slow attempt cannot overwrite a newer one.
+- **nack(retryable)** — one transaction clears the lease, sets
+  `availableAt = now + backoff`, and records the last error on the item. The job
+  keeps its position.
+- **nack(fatal)**, or attempts exhausted at claim — one transaction appends the
+  dead-letter document, clears the lease, advances `headSeq`, and deletes the
+  item.
+
+## Legacy repair
+
+Older releases could leave orphan items at or past `nextSeq` (interrupted
+enqueue) or stale items below `headSeq` (interrupted ack). `nyala repair` reports
+these without changing anything and deletes them only with `--apply`. Missing
+in-range items, malformed items and an absent partition state are refused rather
+than guessed at, so repair cannot silently discard live work.
 
 ## Liveness
 

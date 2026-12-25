@@ -5,10 +5,26 @@ to a rule in SEMANTICS.md is always recorded here.
 
 ## Unreleased
 
+### Added — atomic transitions
+
+- `Transactor` store capability with atomic `get`/`create`/`put`/`delete`
+  batches (`S7`), implemented by `Memory` and the Sassaby control-socket adapter.
+- `OpenSassaby` options for the Sassaby control socket (`WithControlSocket`,
+  `--sassaby-socket`, `SASSABY_SOCKET`) and store-root prefix mapping.
+- All composite queue transitions are one transaction (`Q10`): enqueue and
+  delayed enqueue, claim, exhausted-claim and fatal retry dead-lettering, ack,
+  retryable retry, release and requeue. This removes orphan-item wedges, stale
+  settled item documents, phantom leases and partial dead-letter moves.
+- `Peek` and `Status` use version-guarded transaction snapshots (`Q12`).
+- `nyala repair` reports and optionally removes legacy orphan/stale item
+  documents while refusing unsafe gaps, malformed items or absent state (`Q11`).
+- Smoke coverage against a real mounted Sassaby store with a control socket,
+  including orphan repair.
+
 ### Added
 
 - **M0 — the contract and the store surface.** `SEMANTICS.md` with the store
-  rules S1–S6, the document types (`Partition`, `Job`, `Lease`, `DeadLetter`), the
+  rules S1–S7, the document types (`Partition`, `Job`, `Lease`, `DeadLetter`), the
   `Store` interface, and an in-memory store with genuine compare-and-swap
   (`ErrStale` on a spent version, one winner under concurrency).
 
