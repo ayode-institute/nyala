@@ -61,7 +61,8 @@ ships behind a mount guard.
 
 **M2 — the worker.** `Worker`, `Registry`, `LoadRegistry`, `ExecRunner` and
 `FatalExitCode`: a drain loop, concurrency, graceful shutdown, redelivery in
-place and declared handlers. `nyala work` runs it. W1–W4 are pinned by tests.
+place and declared handlers. `nyala work` runs it and watches its handlers file
+for changes. W1–W5 are pinned by tests.
 
 **M3 — the CLI.** `nyala enqueue | peek | status --json | work | dlq retry`, with
 `install.sh` building `bin/nyala`. `status --json` is the supervisor surface; a
@@ -134,6 +135,7 @@ make check            # headers, gofmt, vet, race tests
 nyala enqueue --store-root /mounted/_queue --partition issue:o/p#1 --kind announce --payload job.json
 nyala status  --store-root /mounted/_queue --json
 nyala work    --store-root /mounted/_queue --handlers handlers.json --once
+nyala work    --store-root /mounted/_queue --handlers handlers.json --handlers-refresh 1s
 nyala repair  --store-root /mounted/_queue --json
 ```
 
@@ -149,6 +151,12 @@ The handlers file is a JSON array of
 A handler receives the payload on standard input and the job identity in
 `NYALA_JOB_ID`, `NYALA_PARTITION`, `NYALA_KIND`, `NYALA_ATTEMPT` and
 `NYALA_IDEMPOTENCY_KEY`; exit status `2` is fatal.
+
+While `nyala work` runs, it polls the handlers file every `--handlers-refresh`
+(default `1s`; `0` disables monitoring). A changed file is reloaded only after the
+complete new document parses; a malformed rewrite is logged and refused while the
+previous registry remains active. Atomic renames of the handlers file are seen on
+the next poll.
 
 ## Licence
 

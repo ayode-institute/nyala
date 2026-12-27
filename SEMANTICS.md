@@ -127,6 +127,12 @@ program and TTL; a payload can never name an executable, and an undeclared kind 
 dead-lettered with that reason rather than retried.
 `TestW4PayloadCannotNameAProgram`
 
+**W5 — a running worker reloads a changed handlers file atomically.** The handlers
+file is monitored while the worker runs; a changed file replaces the registry only
+after the complete new document parses, so a malformed rewrite is refused with its
+reason and the last valid registry stays active for later claims.
+`TestW5RegistryReloadsOnChange`
+
 ---
 
 ## Non-goals

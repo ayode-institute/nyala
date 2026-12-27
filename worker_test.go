@@ -9,6 +9,10 @@ package nyala
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -249,5 +253,100 @@ func TestHandlerExitCodesDecide(t *testing.T) {
 	}
 	if _, err := q.Claim(context.Background(), "p", "w"); !errors.Is(err, ErrNoJob) {
 		t.Fatalf("claim before the backoff = %v, want ErrNoJob", err)
+	}
+}
+
+// waitLog waits for one worker log line containing the wanted substring.
+func waitLog(t *testing.T, logs <-chan string, wanted string) string {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case line := <-logs:
+			if strings.Contains(line, wanted) {
+				return line
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for log %q", wanted)
+		}
+	}
+}
+
+// SEMANTICS.md W5: a running worker reloads its handlers file only after the
+// new document parses completely, and a malformed rewrite keeps the last valid
+// registry active.
+func TestW5RegistryReloadsOnChange(t *testing.T) {
+	clock := newClock()
+	q := newQueue(clock)
+	path := filepath.Join(t.TempDir(), "handlers.json")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write handlers: %v", err)
+		}
+	}
+	write(`[{"kind":"old","program":"/declared/old"}]`)
+	registry, err := LoadRegistry(path)
+	if err != nil {
+		t.Fatalf("LoadRegistry() error = %v", err)
+	}
+	// A rewrite between the caller's load and the watcher's start must be
+	// applied on convergence rather than mistaken for the baseline.
+	write(`[{"kind":"new","program":"/declared/new"}]`)
+	runner := &scriptRunner{}
+	logs := make(chan string, 32)
+	worker := &Worker{
+		Queue:       q,
+		Registry:    registry,
+		Owner:       "worker-1",
+		Concurrency: 1,
+		Runner:      runner,
+		Logf: func(format string, args ...any) {
+			logs <- fmt.Sprintf(format, args...)
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.WatchHandlers(ctx, path, 10*time.Millisecond) }()
+	waitLog(t, logs, "watching for changes")
+	enqueue(t, q, "p", "new")
+	if _, err := worker.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain() after startup convergence error = %v", err)
+	}
+	if programs := runner.programs(); len(programs) != 1 || programs[0] != "/declared/new" {
+		t.Fatalf("programs after startup convergence = %v, want [/declared/new]", programs)
+	}
+
+	// A valid rewrite becomes the live registry for subsequent claims.
+	write(`[{"kind":"newer","program":"/declared/newer"}]`)
+	waitLog(t, logs, "reloaded 1 handler(s)")
+	enqueue(t, q, "p", "newer")
+	if _, err := worker.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain() after reload error = %v", err)
+	}
+	if programs := runner.programs(); len(programs) != 2 || programs[1] != "/declared/newer" {
+		t.Fatalf("programs after reload = %v, want [/declared/new /declared/newer]", programs)
+	}
+
+	// A malformed rewrite is refused and the last valid registry still serves.
+	write(`[{"kind":"newer","program":"/declared/first"},{"kind":"newer","program":"/declared/duplicate"}]`)
+	waitLog(t, logs, "reload refused")
+	enqueue(t, q, "p", "newer")
+	if _, err := worker.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain() after refused reload error = %v", err)
+	}
+	programs := runner.programs()
+	if len(programs) != 3 || programs[2] != "/declared/newer" {
+		t.Fatalf("programs after refused reload = %v, want the last valid handler repeated", programs)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WatchHandlers() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchHandlers() did not return after cancellation")
 	}
 }

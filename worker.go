@@ -83,9 +83,20 @@ func LoadRegistry(path string) (Registry, error) {
 	if err != nil {
 		return nil, err
 	}
+	registry, err := parseRegistry(body)
+	if err != nil {
+		return nil, fmt.Errorf("nyala: %s: %v", path, err)
+	}
+	return registry, nil
+}
+
+// parseRegistry decodes and validates one complete handlers document. A caller
+// may replace the live registry only after this returns without error, so a
+// malformed rewrite can never partially replace the previous registry.
+func parseRegistry(body []byte) (Registry, error) {
 	var declared []Handler
 	if err := json.Unmarshal(body, &declared); err != nil {
-		return nil, fmt.Errorf("nyala: %s: %v", path, err)
+		return nil, err
 	}
 	registry := Registry{}
 	for _, handler := range declared {
@@ -167,6 +178,9 @@ func (r ExecRunner) Run(ctx context.Context, handler Handler, job Job) error {
 type Worker struct {
 	Queue    *Queue
 	Registry Registry
+	// registryMu guards Registry so a handler-file reload can swap the whole
+	// registry while in-flight jobs keep the handler they claimed.
+	registryMu sync.RWMutex
 	// Owner identifies this worker in a lease. Two workers must never share one.
 	Owner string
 	// Concurrency is how many jobs this worker runs at once.
@@ -289,9 +303,25 @@ func (w *Worker) drainOnce(ctx context.Context, sem chan struct{}, inflight *syn
 	return worked, nil
 }
 
+// SetRegistry replaces the declared handler registry atomically. In-flight jobs
+// keep the handler they already claimed; later claims see the new registry.
+func (w *Worker) SetRegistry(registry Registry) {
+	w.registryMu.Lock()
+	w.Registry = registry
+	w.registryMu.Unlock()
+}
+
+// handlerFor returns the current declaration for a job kind.
+func (w *Worker) handlerFor(kind string) (Handler, bool) {
+	w.registryMu.RLock()
+	defer w.registryMu.RUnlock()
+	handler, declared := w.Registry[kind]
+	return handler, declared
+}
+
 // settle executes one claimed job and records its outcome.
 func (w *Worker) settle(ctx context.Context, job Job, counts *counters) {
-	handler, declared := w.Registry[job.Kind]
+	handler, declared := w.handlerFor(job.Kind)
 	if !declared {
 		// An undeclared kind is a configuration defect, not a job failure: refuse
 		// it fatally so it lands in the dead letter naming the reason.
