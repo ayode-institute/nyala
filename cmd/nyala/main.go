@@ -30,7 +30,7 @@ usage:
   nyala peek    --partition P [--dlq] [--json] [--store-root DIR]
   nyala status  [--partition P] [--json] [--store-root DIR]
   nyala work    [--concurrency N] [--once] [--partitions P1,P2] --handlers FILE
-                [--store-root DIR]
+                [--handlers-refresh D] [--store-root DIR]
   nyala dlq     retry --partition P --seq N [--store-root DIR]
   nyala repair  [--partition P] [--json] [--apply] [--store-root DIR]
 
@@ -249,6 +249,7 @@ func runWork(args []string) error {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	values := bind(fs, true)
 	handlersPath := fs.String("handlers", "", "JSON array of declared handlers (required)")
+	handlersRefresh := fs.Duration("handlers-refresh", time.Second, "handlers file poll interval; 0 disables reload")
 	concurrency := fs.Int("concurrency", 1, "jobs run at once")
 	once := fs.Bool("once", false, "drain one pass and exit")
 	partitionList := fs.String("partitions", "", "comma-separated partitions; default every partition")
@@ -259,6 +260,9 @@ func runWork(args []string) error {
 	}
 	if *handlersPath == "" {
 		return fmt.Errorf("--handlers is required: a job kind never selects its own program")
+	}
+	if *handlersRefresh < 0 {
+		return fmt.Errorf("--handlers-refresh must not be negative")
 	}
 	registry, err := nyala.LoadRegistry(*handlersPath)
 	if err != nil {
@@ -300,6 +304,13 @@ func runWork(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *handlersRefresh > 0 {
+		go func() {
+			if err := worker.WatchHandlers(ctx, *handlersPath, *handlersRefresh); err != nil {
+				fmt.Fprintf(os.Stderr, "nyala: handlers watch: %v\n", err)
+			}
+		}()
+	}
 	return worker.Run(ctx)
 }
 

@@ -57,6 +57,9 @@ to a rule in SEMANTICS.md is always recorded here.
   is dead-lettered with that reason (`W4`).
 - `ExecRunner`: the payload on stdin, the job identity in the environment, the
   process's exit status deciding retry (`2` is the fatal convention).
+- Handler registry hot reload: a running worker watches its handlers file and
+  atomically replaces the registry after a valid change, preserving the last
+  valid registry when a rewrite is malformed (`W5`).
 
 ### Added — a live smoke test
 
