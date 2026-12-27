@@ -290,6 +290,9 @@ func TestW5RegistryReloadsOnChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRegistry() error = %v", err)
 	}
+	// A rewrite between the caller's load and the watcher's start must be
+	// applied on convergence rather than mistaken for the baseline.
+	write(`[{"kind":"new","program":"/declared/new"}]`)
 	runner := &scriptRunner{}
 	logs := make(chan string, 32)
 	worker := &Worker{
@@ -306,27 +309,34 @@ func TestW5RegistryReloadsOnChange(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- worker.WatchHandlers(ctx, path, 10*time.Millisecond) }()
 	waitLog(t, logs, "watching for changes")
+	enqueue(t, q, "p", "new")
+	if _, err := worker.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain() after startup convergence error = %v", err)
+	}
+	if programs := runner.programs(); len(programs) != 1 || programs[0] != "/declared/new" {
+		t.Fatalf("programs after startup convergence = %v, want [/declared/new]", programs)
+	}
 
 	// A valid rewrite becomes the live registry for subsequent claims.
-	write(`[{"kind":"new","program":"/declared/new"}]`)
+	write(`[{"kind":"newer","program":"/declared/newer"}]`)
 	waitLog(t, logs, "reloaded 1 handler(s)")
-	enqueue(t, q, "p", "new")
+	enqueue(t, q, "p", "newer")
 	if _, err := worker.Drain(context.Background()); err != nil {
 		t.Fatalf("Drain() after reload error = %v", err)
 	}
-	if programs := runner.programs(); len(programs) != 1 || programs[0] != "/declared/new" {
-		t.Fatalf("programs after reload = %v, want [/declared/new]", programs)
+	if programs := runner.programs(); len(programs) != 2 || programs[1] != "/declared/newer" {
+		t.Fatalf("programs after reload = %v, want [/declared/new /declared/newer]", programs)
 	}
 
 	// A malformed rewrite is refused and the last valid registry still serves.
-	write(`[{"kind":"new","program":"/declared/first"},{"kind":"new","program":"/declared/duplicate"}]`)
+	write(`[{"kind":"newer","program":"/declared/first"},{"kind":"newer","program":"/declared/duplicate"}]`)
 	waitLog(t, logs, "reload refused")
-	enqueue(t, q, "p", "new")
+	enqueue(t, q, "p", "newer")
 	if _, err := worker.Drain(context.Background()); err != nil {
 		t.Fatalf("Drain() after refused reload error = %v", err)
 	}
 	programs := runner.programs()
-	if len(programs) != 2 || programs[1] != "/declared/new" {
+	if len(programs) != 3 || programs[2] != "/declared/newer" {
 		t.Fatalf("programs after refused reload = %v, want the last valid handler repeated", programs)
 	}
 

@@ -28,11 +28,20 @@ func (w *Worker) WatchHandlers(ctx context.Context, path string, interval time.D
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	initial, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("nyala: watch handlers %s: %v", path, err)
+	// Converge on the file as it is now before waiting for the first change:
+	// the caller loaded its startup registry before this watcher was started,
+	// so a rewrite in that gap must not be mistaken for the baseline.
+	seen := []byte(nil)
+	if initial, err := os.ReadFile(path); err != nil {
+		logf("handlers %s: initial read refused: %v", path, err)
+	} else {
+		seen = append(seen, initial...)
+		if registry, err := parseRegistry(initial); err != nil {
+			logf("handlers %s: reload refused: %v", path, err)
+		} else {
+			w.SetRegistry(registry)
+		}
 	}
-	seen := append([]byte(nil), initial...)
 	logf("handlers %s: watching for changes (interval %s)", path, interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
