@@ -89,6 +89,10 @@ transition.
   claim lease is the queue's `WithTTL` (or `work --ttl`), not the handler's
   `ttlSeconds`.
 
+## Configuration files
+
+Nyala has no user-level configuration file; queue stores, Sassaby sockets, and handler files are supplied through flags or environment (`NYALA_STORE_ROOT`, `SASSABY_SOCKET`, `--handlers`). Following the Antelope user-configuration convention, any future Nyala user configuration must live under `$XDG_CONFIG_HOME/nyala/` (default `~/.config/nyala/`), with `config.json` as the primary file.
+
 ## The mounted store's rules
 
 The `@`-prefix, exclusive-create and directory-on-first-write rules are exercised
