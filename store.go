@@ -56,13 +56,18 @@ const (
 	TxCreate TxOpKind = "create"
 	// TxPut replaces an existing document at the expected version.
 	TxPut TxOpKind = "put"
+	// TxAppend appends one JSONL record to an existing table (or creates it).
+	// When ExpectedVersion is non-empty it must still name the table version
+	// the caller read; an empty expected version appends to the current table.
+	TxAppend TxOpKind = "append"
 	// TxDelete removes an existing document at the expected version.
 	TxDelete TxOpKind = "delete"
 )
 
 // TxOp is one operation inside a transaction batch. Every existing-document
 // write or delete carries the version the caller read; create requires an empty
-// ExpectedVersion. An empty expected version on put or delete is rejected.
+// ExpectedVersion. An empty expected version on put or delete is rejected;
+// append accepts an empty or matching expected version.
 type TxOp struct {
 	Kind            TxOpKind
 	Path            string
@@ -143,13 +148,19 @@ type Job struct {
 	EnqueuedAt time.Time `json:"enqueuedAt,omitzero"`
 }
 
-// DeadLetter is a job that will not be retried, with what is needed to decide
-// what to do about it.
+// DeadLetter is the in-memory view of a partition's dead-letter entries.
+// Individual entries are persisted as JSONL records, one DeadLetterItem per
+// line; the legacy aggregate {items,version} shape remains readable.
 type DeadLetter struct {
-	Version int `json:"version"`
-	// Items is append-only and bounded by the failure rate: it is the one
-	// structure in the queue that is not drained.
 	Items []DeadLetterItem `json:"items"`
+}
+
+// deadLetterTombstone marks a dead-letter entry as requeued without rewriting
+// the append-only table. It is an internal JSONL record, not a DeadLetterItem.
+type deadLetterTombstone struct {
+	Requeued bool   `json:"requeued"`
+	ID       string `json:"id,omitempty"`
+	Seq      uint64 `json:"seq,omitempty"`
 }
 
 // DeadLetterItem is one abandoned job.

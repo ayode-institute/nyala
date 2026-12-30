@@ -7,12 +7,14 @@
 package nyala
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
@@ -460,7 +462,7 @@ func (q *Queue) Requeue(ctx context.Context, partition string, seq uint64) (Job,
 		return Job{}, err
 	}
 	for attempt := 0; attempt < q.opts.Retries; attempt++ {
-		letter, letterVersion, err := q.readDeadLetter(ctx, partition)
+		letter, _, err := q.readDeadLetter(ctx, partition)
 		if err != nil {
 			return Job{}, err
 		}
@@ -495,14 +497,6 @@ func (q *Queue) Requeue(ctx context.Context, partition string, seq uint64) (Job,
 		job.ID = newID(partition, job.Seq)
 		state.NextSeq = job.Seq + 1
 		state.Version++
-		kept := make([]DeadLetterItem, 0, len(letter.Items)-1)
-		for _, existing := range letter.Items {
-			if existing.Seq != seq || existing.ID != item.ID {
-				kept = append(kept, existing)
-			}
-		}
-		letter.Items = kept
-		letter.Version++
 		itemBody, err := json.Marshal(job)
 		if err != nil {
 			return Job{}, err
@@ -511,14 +505,14 @@ func (q *Queue) Requeue(ctx context.Context, partition string, seq uint64) (Job,
 		if err != nil {
 			return Job{}, err
 		}
-		letterBody, err := json.Marshal(letter)
+		tombstoneBody, err := json.Marshal(deadLetterTombstone{Requeued: true, ID: item.ID, Seq: item.Seq})
 		if err != nil {
 			return Job{}, err
 		}
 		if _, err := q.transact(ctx, []TxOp{
 			{Kind: TxCreate, Path: q.itemPath(partition, job.Seq), Data: itemBody},
 			txWriteOp(q.statePath(partition), stateVersion, stateBody),
-			txWriteOp(q.deadLetterPath(partition), letterVersion, letterBody),
+			{Kind: TxAppend, Path: q.deadLetterPath(partition), Data: tombstoneBody},
 		}); err != nil {
 			if errors.Is(err, ErrStale) {
 				continue
@@ -595,11 +589,11 @@ func (q *Queue) Status(ctx context.Context, partition string) (Status, error) {
 		depth := int(state.NextSeq - state.HeadSeq)
 		deadLetters := len(letter.Items)
 		if letterIndex >= 0 {
-			var snapshot DeadLetter
-			if err := json.Unmarshal(results[letterIndex].Data, &snapshot); err != nil {
+			snapshot, err := parseDeadLetterItems(results[letterIndex].Data)
+			if err != nil {
 				return Status{}, fmt.Errorf("%w: %s dead-letter snapshot: %v", ErrCorrupt, partition, err)
 			}
-			deadLetters = len(snapshot.Items)
+			deadLetters = len(snapshot)
 		}
 		status := Status{Partition: partition, Depth: depth, AvailableAt: state.AvailableAt, DeadLetter: deadLetters}
 		now := q.opts.Now().UTC()
@@ -644,31 +638,14 @@ func (q *Queue) deadLetterOps(ctx context.Context, partition string, state *Part
 	if itemVersion == "" {
 		return nil, fmt.Errorf("%w: %s seq %d has no item version", ErrCorrupt, partition, job.Seq)
 	}
-	letter, letterVersion, err := q.readDeadLetter(ctx, partition)
-	if err != nil {
-		return nil, err
-	}
 	entry := DeadLetterItem{
 		ID: job.ID, Seq: job.Seq, Kind: job.Kind, Payload: job.Payload,
 		Attempts: job.Attempts, IdempotencyKey: job.IdempotencyKey,
 		Reason: reason, LastError: lastError, At: q.opts.Now().UTC(),
 	}
-	found := false
-	for _, existing := range letter.Items {
-		if existing.ID == entry.ID && existing.Seq == entry.Seq {
-			found = true
-			break
-		}
-	}
-	ops := make([]TxOp, 0, 3)
-	if !found {
-		letter.Version++
-		letter.Items = append(letter.Items, entry)
-		letterBody, err := json.Marshal(letter)
-		if err != nil {
-			return nil, err
-		}
-		ops = append(ops, txWriteOp(q.deadLetterPath(partition), letterVersion, letterBody))
+	entryBody, err := json.Marshal(entry)
+	if err != nil {
+		return nil, err
 	}
 	state.clearLease(job.Seq)
 	state.HeadSeq = job.Seq + 1
@@ -677,11 +654,11 @@ func (q *Queue) deadLetterOps(ctx context.Context, partition string, state *Part
 	if err != nil {
 		return nil, err
 	}
-	ops = append(ops,
+	return []TxOp{
+		{Kind: TxAppend, Path: q.deadLetterPath(partition), Data: entryBody},
 		txWriteOp(q.statePath(partition), stateVersion, stateBody),
-		TxOp{Kind: TxDelete, Path: q.itemPath(partition, job.Seq), ExpectedVersion: itemVersion},
-	)
-	return ops, nil
+		{Kind: TxDelete, Path: q.itemPath(partition, job.Seq), ExpectedVersion: itemVersion},
+	}, nil
 }
 
 func (q *Queue) requireLease(state *Partition, job Job, owner string) error {
@@ -750,18 +727,93 @@ func (q *Queue) readItem(ctx context.Context, partition string, seq uint64) (*Jo
 }
 
 func (q *Queue) readDeadLetter(ctx context.Context, partition string) (DeadLetter, string, error) {
-	letter := DeadLetter{Version: 1}
 	data, version, err := q.store.Read(q.deadLetterPath(partition))
 	if err != nil {
-		return letter, "", err
+		return DeadLetter{}, "", err
 	}
 	if data == nil {
-		return letter, "", nil
+		return DeadLetter{}, "", nil
 	}
-	if err := json.Unmarshal(data, &letter); err != nil {
+	items, err := parseDeadLetterItems(data)
+	if err != nil {
 		return DeadLetter{}, "", fmt.Errorf("%w: %s: %v", ErrCorrupt, q.deadLetterPath(partition), err)
 	}
-	return letter, version, nil
+	return DeadLetter{Items: items}, version, nil
+}
+
+// parseDeadLetterItems decodes the JSONL dead-letter table. Each record is a
+// DeadLetterItem; a legacy aggregate {items,version} record is also accepted,
+// and a requeued tombstone removes its entry without rewriting the table.
+func parseDeadLetterItems(data []byte) ([]DeadLetterItem, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+	items := make([]DeadLetterItem, 0)
+	index := map[string]int{}
+	add := func(item DeadLetterItem) {
+		key := deadLetterKey(item.ID, item.Seq)
+		if at, ok := index[key]; ok {
+			items[at] = item
+			return
+		}
+		index[key] = len(items)
+		items = append(items, item)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	for {
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				return items, nil
+			}
+			return nil, err
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &probe); err != nil {
+			return nil, err
+		}
+		if _, legacy := probe["items"]; legacy {
+			var aggregate DeadLetter
+			if err := json.Unmarshal(trimmed, &aggregate); err != nil {
+				return nil, err
+			}
+			for _, item := range aggregate.Items {
+				add(item)
+			}
+			continue
+		}
+		if value, ok := probe["requeued"]; ok {
+			var requeued bool
+			if err := json.Unmarshal(value, &requeued); err == nil && requeued {
+				var tombstone deadLetterTombstone
+				if err := json.Unmarshal(trimmed, &tombstone); err != nil {
+					return nil, err
+				}
+				key := deadLetterKey(tombstone.ID, tombstone.Seq)
+				if at, ok := index[key]; ok {
+					items = append(items[:at], items[at+1:]...)
+					delete(index, key)
+					for i := at; i < len(items); i++ {
+						index[deadLetterKey(items[i].ID, items[i].Seq)] = i
+					}
+				}
+				continue
+			}
+		}
+		var item DeadLetterItem
+		if err := json.Unmarshal(trimmed, &item); err != nil {
+			return nil, err
+		}
+		add(item)
+	}
+}
+
+func deadLetterKey(id string, seq uint64) string {
+	return id + ":" + fmt.Sprint(seq)
 }
 
 // Paths. A partition is escaped so it stays a single segment: a name may contain

@@ -53,7 +53,7 @@ names the test that pins it.
 
 All four milestones are complete. **M1 — the queue.** `Enqueue`, `Claim`, `Ack`,
 `Retry`, `Peek` and `Status` over the store, with per-partition ordering, leased
-claims, fenced acks, exponential backoff and a dead-letter document. All nine
+claims, fenced acks, exponential backoff and a dead-letter table. All nine
 queue rules (`Q1`–`Q9`) are named in [SEMANTICS.md](SEMANTICS.md); `Q7` is the
 bounded-drain rule (a drained partition's documents do not grow with
 throughput), not "nothing remains". A mounted-store backend (`OpenSassaby`)
@@ -75,9 +75,10 @@ transition.
 
 ## Design notes
 
-- The **dead-letter document lives in the store** — small, rare, and inspectable
-  with the same `peek` as the live queue. Completed work does not: an ack
-  removes the item document, and the worker keeps no local copy.
+- The **dead-letter table lives in the store** — one JSONL `DeadLetterItem` per
+  record, append-only, and inspectable with the same `peek` as the live queue.
+  Completed work does not: an ack removes the item document, and the worker
+  keeps no local copy.
 - **No append log is required for correctness.** Ordering comes from `headSeq` in
   a compared-and-swapped document, so a history append is telemetry that may be
   rotated or dropped.
