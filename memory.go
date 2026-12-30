@@ -7,6 +7,7 @@
 package nyala
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 	"strconv"
@@ -159,6 +160,25 @@ func (m *Memory) Transact(ops []TxOp) ([]TxResult, error) {
 			}
 			nextSeq++
 			next := memoryDoc{data: append([]byte(nil), op.Data...), version: nextSeq}
+			overlay[op.Path] = &next
+			results[i] = TxResult{Version: strconv.FormatInt(nextSeq, 10)}
+		case TxAppend:
+			if op.ExpectedVersion != "" && (!exists || op.ExpectedVersion != version) {
+				return nil, fmt.Errorf("%w: %s", ErrStale, op.Path)
+			}
+			var data []byte
+			if exists {
+				data = append(data, doc.data...)
+			}
+			if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
+				data = append(data, '\n')
+			}
+			data = append(data, op.Data...)
+			if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
+				data = append(data, '\n')
+			}
+			nextSeq++
+			next := memoryDoc{data: data, version: nextSeq}
 			overlay[op.Path] = &next
 			results[i] = TxResult{Version: strconv.FormatInt(nextSeq, 10)}
 		case TxDelete:

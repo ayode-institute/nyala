@@ -213,6 +213,15 @@ func (s *sassabyTxnStore) Transact(ops []TxOp) ([]TxResult, error) {
 			wire.Records = &records
 			wire.IfVersion = op.ExpectedVersion
 			prepareDirs = append(prepareDirs, op.Path)
+		case TxAppend:
+			raw, err := singleTxRecord(op.Data)
+			if err != nil {
+				return nil, err
+			}
+			records := []json.RawMessage{raw}
+			wire.Records = &records
+			wire.IfVersion = op.ExpectedVersion
+			prepareDirs = append(prepareDirs, op.Path)
 		case TxDelete:
 			if op.ExpectedVersion == "" {
 				return nil, fmt.Errorf("%w: delete %s requires a version", ErrStale, op.Path)
@@ -254,15 +263,18 @@ func (s *sassabyTxnStore) Transact(ops []TxOp) ([]TxResult, error) {
 		}
 		switch op.Kind {
 		case TxGet:
-			if len(result.Records) > 1 {
-				return nil, fmt.Errorf("%w: transaction get %s returned %d records", ErrCorrupt, op.Path, len(result.Records))
-			}
 			var data []byte
-			if len(result.Records) == 1 {
-				data = append([]byte(nil), result.Records[0]...)
+			for j, record := range result.Records {
+				if j > 0 {
+					data = append(data, '\n')
+				}
+				data = append(data, record...)
+			}
+			if len(result.Records) > 1 {
+				data = append(data, '\n')
 			}
 			results[i] = TxResult{Data: data, Version: result.Version}
-		case TxCreate, TxPut:
+		case TxCreate, TxPut, TxAppend:
 			if result.Version == "" {
 				return nil, fmt.Errorf("%w: transaction %s %s returned no version", ErrCorrupt, op.Kind, op.Path)
 			}

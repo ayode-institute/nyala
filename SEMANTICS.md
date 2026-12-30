@@ -35,10 +35,11 @@ its own.
 `TestS6StoreHonoursCancelledContext`
 
 **S7 — a transaction batch is atomic and version-checked.** A batch of document
-gets, creates, puts and deletes either commits every operation or changes
+gets, creates, puts, appends and deletes either commits every operation or changes
 nothing; existing-document writes and deletes require the version the caller
-read, and a stale or duplicate create fails with `ErrStale`. Reads inside a batch
-see earlier writes in that batch.
+read, and a stale or duplicate create fails with `ErrStale`. Append adds one
+JSONL record and accepts an empty or matching version. Reads inside a batch see
+earlier writes in that batch.
 `TestS7TransactionIsAtomicAndVersionChecked`
 
 ---
@@ -76,7 +77,7 @@ still at the head.
 `TestQ5NackKeepsPositionAndBacksOff`
 
 **Q6 — a job past its attempts, or a non-retryable failure, moves to the
-dead-letter document with its reason, attempt count and last error.**
+dead-letter table with its reason, attempt count and last error.**
 `TestQ6DeadLetterCarriesItsReason`
 
 **Q7 — draining is bounded.** Acking removes the item document and advances
@@ -106,6 +107,14 @@ the partition document and its dependent item/dead-letter documents through one
 version-guarded transaction snapshot (retrying when the snapshot moved), so they
 do not mix independently opened documents from different transitions.
 `TestQ12PeekAndStatusUseAtomicSnapshots`
+
+**Q13 — dead-letter entries are appended as individual JSONL records.** A
+dead-letter transition appends only the new entry together with the partition
+state put and item delete in one transaction; it never re-sends existing
+dead-letter entries. Legacy aggregate `{items,version}` documents remain
+readable and appendable, and a requeue records a tombstone without rewriting the
+table.
+`TestQ13DeadLetterAppendsOneRecord`
 
 ---
 

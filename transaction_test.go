@@ -74,6 +74,19 @@ func TestS7TransactionIsAtomicAndVersionChecked(t *testing.T) {
 	if _, err := store.Transact([]TxOp{{Kind: TxDelete, Path: "c"}}); !errors.Is(err, ErrStale) {
 		t.Fatalf("delete without version error = %v, want ErrStale", err)
 	}
+	appended, err := store.Transact([]TxOp{{Kind: TxAppend, Path: "c", ExpectedVersion: results[0].Version, Data: []byte(`{"n":4}`)}})
+	if err != nil {
+		t.Fatalf("append error = %v", err)
+	}
+	if appended[0].Version == results[0].Version {
+		t.Fatal("append did not advance the version")
+	}
+	if data, _, _ := store.Read("c"); string(data) != "{\"n\":3}\n{\"n\":4}\n" {
+		t.Fatalf("appended document = %q", data)
+	}
+	if _, err := store.Transact([]TxOp{{Kind: TxAppend, Path: "c", ExpectedVersion: results[0].Version, Data: []byte(`{"n":5}`)}}); !errors.Is(err, ErrStale) {
+		t.Fatalf("stale append error = %v, want ErrStale", err)
+	}
 }
 
 func mustVersion(t *testing.T, store Store, path string) string {
@@ -166,6 +179,25 @@ func strictQueue(t *testing.T, options ...Option) (*Queue, *strictStore) {
 	store := &strictStore{Memory: inner}
 	base := []Option{WithClock(clock.Now), WithTTL(30 * time.Second), WithMaxAttempts(3), WithBackoff(2*time.Second, 8*time.Second)}
 	return New(store, append(base, options...)...), store
+}
+
+func readDeadLetters(t *testing.T, store Store, path string) []DeadLetterItem {
+	t.Helper()
+	data, version, err := store.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data == nil {
+		t.Fatalf("Read(%s) is absent", path)
+	}
+	if version == "" {
+		t.Fatalf("Read(%s) has no version", path)
+	}
+	items, err := parseDeadLetterItems(data)
+	if err != nil {
+		t.Fatalf("Read(%s) = %q: %v", path, data, err)
+	}
+	return items
 }
 
 func readJSON(t *testing.T, store Store, path string, target any) {
@@ -289,10 +321,9 @@ func TestQ10CompositeTransitionsAreAtomic(t *testing.T) {
 		if store.transactionCount()-before != 1 {
 			t.Fatalf("exhausted claim used %d transactions, want 1", store.transactionCount()-before)
 		}
-		var letter DeadLetter
-		readJSON(t, store, q.deadLetterPath("p"), &letter)
+		letter := readDeadLetters(t, store, q.deadLetterPath("p"))
 		readJSON(t, store, q.statePath("p"), &state)
-		if len(letter.Items) != 1 || state.HeadSeq != 1 {
+		if len(letter) != 1 || state.HeadSeq != 1 {
 			t.Fatalf("dead-letter move letter=%+v state=%+v", letter, state)
 		}
 		absent(t, store, q.itemPath("p", 0))
@@ -442,11 +473,10 @@ func TestQ10CompositeTransitionsAreAtomic(t *testing.T) {
 		if _, err := q.Requeue(ctx, "p", job.Seq); !errors.Is(err, injected) {
 			t.Fatalf("failed Requeue error = %v", err)
 		}
-		var letter DeadLetter
+		letter := readDeadLetters(t, store, q.deadLetterPath("p"))
 		var state Partition
-		readJSON(t, store, q.deadLetterPath("p"), &letter)
 		readJSON(t, store, q.statePath("p"), &state)
-		if len(letter.Items) != 1 || state.NextSeq != 1 {
+		if len(letter) != 1 || state.NextSeq != 1 {
 			t.Fatalf("failed requeue changed letter=%+v state=%+v", letter, state)
 		}
 		absent(t, store, q.itemPath("p", 1))
@@ -458,14 +488,86 @@ func TestQ10CompositeTransitionsAreAtomic(t *testing.T) {
 		if store.transactionCount()-before != 1 {
 			t.Fatalf("requeue used %d transactions, want 1", store.transactionCount()-before)
 		}
-		readJSON(t, store, q.deadLetterPath("p"), &letter)
+		letter = readDeadLetters(t, store, q.deadLetterPath("p"))
 		readJSON(t, store, q.statePath("p"), &state)
-		if len(letter.Items) != 0 || state.NextSeq != 2 || requeued.Seq != 1 {
+		if len(letter) != 0 || state.NextSeq != 2 || requeued.Seq != 1 {
 			t.Fatalf("requeue letter=%+v state=%+v job=%+v", letter, state, requeued)
 		}
 		readJSON(t, store, q.itemPath("p", 1), new(Job))
 	})
 
+}
+
+// SEMANTICS.md Q13: dead-letter entries are appended as individual JSONL
+// records, and requeue appends a tombstone instead of rewriting the table.
+func TestQ13DeadLetterAppendsOneRecord(t *testing.T) {
+	ctx := context.Background()
+	q, store := strictQueue(t)
+	legacyItems := make([]DeadLetterItem, 300)
+	for i := range legacyItems {
+		legacyItems[i] = DeadLetterItem{
+			ID: fmt.Sprintf("legacy-%d", i), Seq: uint64(100 + i), Kind: "work",
+			Payload: json.RawMessage(`{"n":1}`), Reason: "legacy", LastError: "old failure",
+		}
+	}
+	legacy, err := json.Marshal(DeadLetter{Items: legacyItems})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Memory.CAS(q.deadLetterPath("p"), "", legacy); err != nil {
+		t.Fatal(err)
+	}
+	if items, err := q.DeadLetters(ctx, "p"); err != nil || len(items) != 300 {
+		t.Fatalf("legacy dead letters = %d, err=%v", len(items), err)
+	}
+	if _, err := q.Enqueue(ctx, "p", Job{Kind: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := q.Claim(ctx, "p", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ops []TxOp
+	store.hook = func(operation []TxOp) error {
+		ops = append(ops, operation...)
+		return nil
+	}
+	if err := q.Retry(ctx, "p", job, "worker", "fatal", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 3 || ops[0].Kind != TxAppend || ops[1].Kind != TxPut || ops[2].Kind != TxDelete {
+		t.Fatalf("dead-letter ops = %+v", ops)
+	}
+	if len(ops[0].Data) >= 4096 {
+		t.Fatalf("dead-letter append carried %d bytes, want one small entry", len(ops[0].Data))
+	}
+	items, err := q.DeadLetters(ctx, "p")
+	if err != nil || len(items) != 301 || items[len(items)-1].ID != job.ID {
+		t.Fatalf("dead letters after append = %d, err=%v", len(items), err)
+	}
+
+	ops = nil
+	requeued, err := q.Requeue(ctx, "p", job.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 3 || ops[0].Kind != TxCreate || ops[1].Kind != TxPut || ops[2].Kind != TxAppend {
+		t.Fatalf("requeue ops = %+v", ops)
+	}
+	if requeued.Seq != 1 {
+		t.Fatalf("requeued seq = %d, want 1", requeued.Seq)
+	}
+	if _, err := q.Requeue(ctx, "p", job.Seq); !errors.Is(err, ErrNoJob) {
+		t.Fatalf("second requeue error = %v, want ErrNoJob", err)
+	}
+	items, err = q.DeadLetters(ctx, "p")
+	if err != nil || len(items) != 300 {
+		t.Fatalf("dead letters after requeue = %d, err=%v", len(items), err)
+	}
+	status, err := q.Status(ctx, "p")
+	if err != nil || status.DeadLetter != 300 {
+		t.Fatalf("status after requeue = %+v, err=%v", status, err)
+	}
 }
 
 // SEMANTICS.md Q11: legacy unreachable items are repaired without touching live work.

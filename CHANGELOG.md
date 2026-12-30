@@ -7,6 +7,11 @@ to a rule in SEMANTICS.md is always recorded here.
 
 ### Added — atomic transitions
 
+- Dead-letter entries are individual JSONL records appended through Sassaby's
+  existing `append` transaction operation (`Q13`); a dead-letter transition no
+  longer rewrites the entire dead-letter document. Legacy aggregate documents
+  remain readable, the unused integer `DeadLetter.Version` is removed, and a
+  requeue records a tombstone without a whole-table rewrite.
 - `Transactor` store capability with atomic `get`/`create`/`put`/`delete`
   batches (`S7`), implemented by `Memory` and the Sassaby control-socket adapter.
 - `OpenSassaby` options for the Sassaby control socket (`WithControlSocket`,

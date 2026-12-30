@@ -18,14 +18,15 @@ Three documents per partition, all mutated by version-checked transactions:
 ```
 queue/<partition>          { headSeq, nextSeq, availableAt, inflight: [lease] }
 queue/<partition>/<seq>    { id, kind, payload, attempts, maxAttempts, idempotencyKey, lastError }
-deadletter/<partition>     { items: [deadLetterItem] }
+deadletter/<partition>     one DeadLetterItem JSONL record per dead-lettered job
 ```
 
 - `queue/<partition>` is bounded by the number of outstanding claims, not by
   throughput: acking removes the item document and advances `headSeq`.
-- `deadletter/<partition>` is the one structure that is not drained. It is small
-  because it holds only what will not be retried, and it lives in the store
-  because it is still work — someone must decide about it.
+- `deadletter/<partition>` is the one structure that is not drained. Each entry
+  is appended as its own JSONL record; the table is never rewritten to add or
+  requeue one. It lives in the store because it is still work — someone must
+  decide about it. Legacy aggregate `{items,version}` records remain readable.
 - Completed jobs are **not** stored here. They belong to the worker's local state
   directory, rotated, and to whatever observability sink is configured.
 
@@ -45,8 +46,8 @@ batch carrying the versions read for each existing document:
   item `lastError` when present, in one batch; fatal/exhausted retry uses the
   dead-letter batch above.
 - **release** — clear the lease and partition due time in one partition put.
-- **requeue** — create the new tail item, advance `nextSeq`, and remove the
-  dead-letter entry in one batch.
+- **requeue** — create the new tail item, advance `nextSeq`, and append a
+  requeue tombstone to the dead-letter table in one batch.
 
 A stale version or duplicate create fails the whole batch with `ErrStale`; the
 operation re-reads and retries, bounded by `Options.Retries`. No cleanup append,
@@ -78,9 +79,8 @@ Because only the head is ever claimable, order needs no coordination.
 - **nack(retryable)** — one transaction clears the lease, sets
   `availableAt = now + backoff`, and records the last error on the item. The job
   keeps its position.
-- **nack(fatal)**, or attempts exhausted at claim — one transaction appends the
-  dead-letter document, clears the lease, advances `headSeq`, and deletes the
-  item.
+- **nack(fatal)**, or attempts exhausted at claim — one transaction appends one
+  dead-letter record, clears the lease, advances `headSeq`, and deletes the item.
 
 ## Legacy repair
 

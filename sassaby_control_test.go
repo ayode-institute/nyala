@@ -61,6 +61,7 @@ func TestSassabyControlTransactMapping(t *testing.T) {
 				{Op: "create", Path: "_queue/queue/p/@0000000000000001", Version: "v1", Count: 1},
 				{Op: "put", Path: "_queue/queue/p/@state", Version: "v2", Count: 1},
 				{Op: "delete", Path: "_queue/queue/p/@old", Version: "v9", Count: 0},
+				{Op: "append", Path: "_queue/deadletter/p/@state", Version: "v10", Count: 2},
 			},
 		}
 	})
@@ -78,20 +79,22 @@ func TestSassabyControlTransactMapping(t *testing.T) {
 		{Kind: TxCreate, Path: "queue/p/@0000000000000001", Data: []byte("{\"id\":\"job\"}")},
 		{Kind: TxPut, Path: "queue/p/@state", ExpectedVersion: "v0", Data: []byte("{\"nextSeq\":2}")},
 		{Kind: TxDelete, Path: "queue/p/@old", ExpectedVersion: "v9"},
+		{Kind: TxAppend, Path: "deadletter/p/@state", Data: []byte(`{"id":"dead"}`)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(results) != 4 ||
+	if len(results) != 5 ||
 		results[0].Version != "v0" || string(results[0].Data) != `{"state":"ok"}` ||
-		results[1].Version != "v1" || results[2].Version != "v2" || results[3].Version != "v9" {
+		results[1].Version != "v1" || results[2].Version != "v2" || results[3].Version != "v9" ||
+		results[4].Version != "v10" {
 		t.Fatalf("results = %+v", results)
 	}
 	mu.Lock()
 	request := received
 	count := calls
 	mu.Unlock()
-	if count != 1 || request.V != controlProtocolVersion || request.Op != "transact" || len(request.Ops) != 4 {
+	if count != 1 || request.V != controlProtocolVersion || request.Op != "transact" || len(request.Ops) != 5 {
 		t.Fatalf("request = %+v calls=%d", request, count)
 	}
 	if request.Ops[0].Op != "get" || request.Ops[0].Path != "_queue/queue/p/@state" || request.Ops[0].IfVersion != "v0" || request.Ops[0].Records != nil {
@@ -105,6 +108,30 @@ func TestSassabyControlTransactMapping(t *testing.T) {
 	}
 	if request.Ops[3].Op != "delete" || request.Ops[3].IfVersion != "v9" || request.Ops[3].Records != nil {
 		t.Fatalf("delete op = %+v", request.Ops[3])
+	}
+	if request.Ops[4].Op != "append" || request.Ops[4].IfVersion != "" || request.Ops[4].Records == nil || len(*request.Ops[4].Records) != 1 || string((*request.Ops[4].Records)[0]) != `{"id":"dead"}` {
+		t.Fatalf("append op = %+v", request.Ops[4])
+	}
+}
+
+func TestSassabyControlTransactGetReturnsAllJSONLRecords(t *testing.T) {
+	socket := startFakeSassabyControl(t, func(controlRequest) controlResponse {
+		return controlResponse{Results: []controlResult{{
+			Op: "get", Path: "_queue/deadletter/p/@state", Version: "v1",
+			Records: []json.RawMessage{json.RawMessage(`{"id":"a","seq":0}`), json.RawMessage(`{"id":"b","seq":1}`)}, Count: 2,
+		}}}
+	})
+	client, err := newSassabyControlClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &sassabyTxnStore{sassabyStore: &sassabyStore{root: t.TempDir()}, control: client}
+	results, err := tx.Transact([]TxOp{{Kind: TxGet, Path: "deadletter/p/@state", ExpectedVersion: "v1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(results[0].Data); got != "{\"id\":\"a\",\"seq\":0}\n{\"id\":\"b\",\"seq\":1}\n" {
+		t.Fatalf("multi-record get data = %q", got)
 	}
 }
 
