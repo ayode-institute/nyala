@@ -24,9 +24,10 @@ deadletter/<partition>     one DeadLetterItem JSONL record per dead-lettered job
 - `queue/<partition>` is bounded by the number of outstanding claims, not by
   throughput: acking removes the item document and advances `headSeq`.
 - `deadletter/<partition>` is the one structure that is not drained. Each entry
-  is appended as its own JSONL record; the table is never rewritten to add or
-  requeue one. It lives in the store because it is still work — someone must
-  decide about it. Legacy aggregate `{items,version}` records remain readable.
+  is appended as its own JSONL record; the table is never rewritten to add,
+  requeue or discard one. It lives in the store because it is still work —
+  someone must decide about it. Legacy aggregate `{items,version}` records
+  remain readable.
 - Completed jobs are **not** stored here. They belong to the worker's local state
   directory, rotated, and to whatever observability sink is configured.
 
@@ -48,6 +49,9 @@ batch carrying the versions read for each existing document:
 - **release** — clear the lease and partition due time in one partition put.
 - **requeue** — create the new tail item, advance `nextSeq`, and append a
   requeue tombstone to the dead-letter table in one batch.
+- **discard** — append a discard tombstone to the dead-letter table in one
+  version-checked transaction, without creating an item or changing the
+  partition state.
 
 A stale version or duplicate create fails the whole batch with `ErrStale`; the
 operation re-reads and retries, bounded by `Options.Retries`. No cleanup append,

@@ -155,12 +155,14 @@ type DeadLetter struct {
 	Items []DeadLetterItem `json:"items"`
 }
 
-// deadLetterTombstone marks a dead-letter entry as requeued without rewriting
-// the append-only table. It is an internal JSONL record, not a DeadLetterItem.
+// deadLetterTombstone marks a dead-letter entry as requeued or discarded
+// without rewriting the append-only table. It is an internal JSONL record, not
+// a DeadLetterItem.
 type deadLetterTombstone struct {
-	Requeued bool   `json:"requeued"`
-	ID       string `json:"id,omitempty"`
-	Seq      uint64 `json:"seq,omitempty"`
+	Requeued  bool   `json:"requeued,omitempty"`
+	Discarded bool   `json:"discarded,omitempty"`
+	ID        string `json:"id,omitempty"`
+	Seq       uint64 `json:"seq,omitempty"`
 }
 
 // DeadLetterItem is one abandoned job.

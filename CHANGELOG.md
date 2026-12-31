@@ -12,6 +12,9 @@ to a rule in SEMANTICS.md is always recorded here.
   longer rewrites the entire dead-letter document. Legacy aggregate documents
   remain readable, the unused integer `DeadLetter.Version` is removed, and a
   requeue records a tombstone without a whole-table rewrite.
+- `Queue.Discard` and `nyala dlq discard` remove an obsolete dead-letter entry
+  with a version-checked tombstone (`Q14`), without requeueing it or rewriting
+  the table.
 - `Transactor` store capability with atomic `get`/`create`/`put`/`delete`
   batches (`S7`), implemented by `Memory` and the Sassaby control-socket adapter.
 - `OpenSassaby` options for the Sassaby control socket (`WithControlSocket`,

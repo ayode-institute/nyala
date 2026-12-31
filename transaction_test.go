@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -568,6 +569,69 @@ func TestQ13DeadLetterAppendsOneRecord(t *testing.T) {
 	if err != nil || status.DeadLetter != 300 {
 		t.Fatalf("status after requeue = %+v, err=%v", status, err)
 	}
+}
+
+// SEMANTICS.md Q14: a dead-letter entry can be discarded without requeueing
+// it, by appending a tombstone in one version-checked transaction.
+func TestQ14DiscardRemovesDeadLetterWithoutRequeue(t *testing.T) {
+	ctx := context.Background()
+	injected := errors.New("injected transaction failure")
+
+	q, store := strictQueue(t)
+	if _, err := q.Enqueue(ctx, "p", Job{Kind: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := q.Claim(ctx, "p", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Retry(ctx, "p", job, "worker", "fatal", false); err != nil {
+		t.Fatal(err)
+	}
+	var before Partition
+	readJSON(t, store, q.statePath("p"), &before)
+
+	store.failNextTransact(injected)
+	if err := q.Discard(ctx, "p", job.Seq); !errors.Is(err, injected) {
+		t.Fatalf("failed Discard error = %v", err)
+	}
+	if items, err := q.DeadLetters(ctx, "p"); err != nil || len(items) != 1 {
+		t.Fatalf("failed discard changed dead letters = %d, err=%v", len(items), err)
+	}
+
+	var ops []TxOp
+	store.hook = func(operation []TxOp) error {
+		ops = append(ops, operation...)
+		return nil
+	}
+	if err := q.Discard(ctx, "p", job.Seq); err != nil {
+		t.Fatalf("Discard() error = %v", err)
+	}
+	if len(ops) != 1 || ops[0].Kind != TxAppend || ops[0].ExpectedVersion == "" {
+		t.Fatalf("discard ops = %+v, want one version-checked append", ops)
+	}
+	if data, _, err := store.Read(q.deadLetterPath("p")); err != nil || !strings.Contains(string(data), `"discarded":true`) {
+		t.Fatalf("dead-letter record = %q, err=%v", data, err)
+	}
+	if err := q.Discard(ctx, "p", job.Seq); !errors.Is(err, ErrNoJob) {
+		t.Fatalf("second Discard error = %v, want ErrNoJob", err)
+	}
+	if err := q.Discard(ctx, "p", 99); !errors.Is(err, ErrNoJob) {
+		t.Fatalf("unknown Discard error = %v, want ErrNoJob", err)
+	}
+	if items, err := q.DeadLetters(ctx, "p"); err != nil || len(items) != 0 {
+		t.Fatalf("dead letters after discard = %d, err=%v", len(items), err)
+	}
+	status, err := q.Status(ctx, "p")
+	if err != nil || status.Depth != 0 || status.DeadLetter != 0 {
+		t.Fatalf("status after discard = %+v, err=%v", status, err)
+	}
+	var after Partition
+	readJSON(t, store, q.statePath("p"), &after)
+	if after.HeadSeq != before.HeadSeq || after.NextSeq != before.NextSeq {
+		t.Fatalf("discard moved partition from %+v to %+v", before, after)
+	}
+	absent(t, store, q.itemPath("p", after.NextSeq))
 }
 
 // SEMANTICS.md Q11: legacy unreachable items are repaired without touching live work.

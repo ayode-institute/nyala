@@ -31,7 +31,7 @@ usage:
   nyala status  [--partition P] [--json] [--store-root DIR]
   nyala work    [--concurrency N] [--once] [--partitions P1,P2] --handlers FILE
                 [--handlers-refresh D] [--store-root DIR]
-  nyala dlq     retry --partition P --seq N [--store-root DIR]
+  nyala dlq     retry|discard --partition P --seq N [--store-root DIR]
   nyala repair  [--partition P] [--json] [--apply] [--store-root DIR]
 
 A store is required: --store-root names a mounted document store and
@@ -315,14 +315,15 @@ func runWork(args []string) error {
 }
 
 func runDLQ(args []string) error {
-	if len(args) == 0 || args[0] != "retry" {
+	if len(args) == 0 || (args[0] != "retry" && args[0] != "discard") {
 		fmt.Fprint(os.Stderr, usage)
-		return fmt.Errorf("dlq needs the retry subcommand")
+		return fmt.Errorf("dlq needs the retry or discard subcommand")
 	}
-	fs := flag.NewFlagSet("dlq retry", flag.ContinueOnError)
+	action := args[0]
+	fs := flag.NewFlagSet("dlq "+action, flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	values := bind(fs, false)
-	seq := fs.Uint64("seq", 0, "sequence of the dead letter to requeue")
+	seq := fs.Uint64("seq", 0, "sequence of the dead letter to "+action)
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -332,6 +333,12 @@ func runDLQ(args []string) error {
 	queue, err := openQueue(fs, values)
 	if err != nil {
 		return err
+	}
+	if action == "discard" {
+		if err := queue.Discard(context.Background(), values.partition, *seq); err != nil {
+			return err
+		}
+		return writeJSON(map[string]any{"partition": values.partition, "seq": *seq, "discarded": true})
 	}
 	job, err := queue.Requeue(context.Background(), values.partition, *seq)
 	if err != nil {

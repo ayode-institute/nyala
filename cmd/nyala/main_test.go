@@ -137,6 +137,36 @@ func TestCLIDeadLetterAndRequeue(t *testing.T) {
 	}
 }
 
+func TestCLIDiscardDeadLetter(t *testing.T) {
+	withMemoryStore(t)
+	handlers := filepath.Join(t.TempDir(), "handlers.json")
+	if err := os.WriteFile(handlers, []byte(`[{"kind":"announce","program":"/bin/true"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := capture(t, "enqueue", "--store-root", "/unused", "--partition", "p", "--kind", "unknown"); err != nil {
+		t.Fatalf("enqueue error = %v", err)
+	}
+	if _, err := capture(t, "work", "--store-root", "/unused", "--handlers", handlers, "--once", "--partitions", "p"); err != nil {
+		t.Fatalf("work error = %v", err)
+	}
+	out, err := capture(t, "dlq", "discard", "--store-root", "/unused", "--partition", "p", "--seq", "0")
+	if err != nil {
+		t.Fatalf("dlq discard error = %v", err)
+	}
+	if !strings.Contains(out, `"discarded": true`) {
+		t.Fatalf("discard output = %q, want discarded true", out)
+	}
+	if out, _ := capture(t, "peek", "--store-root", "/unused", "--partition", "p", "--dlq", "--json"); strings.Contains(out, "no handler declared") {
+		t.Fatalf("the dead letter survived the discard: %q", out)
+	}
+	if out, err := capture(t, "status", "--store-root", "/unused", "--json", "--partition", "p"); err != nil || !strings.Contains(out, `"deadLetter": 0`) || !strings.Contains(out, `"depth": 0`) {
+		t.Fatalf("status after discard = %q, err=%v", out, err)
+	}
+	if _, err := capture(t, "dlq", "discard", "--store-root", "/unused", "--partition", "p", "--seq", "0"); err == nil {
+		t.Fatal("second discard of the same entry succeeded, want ErrNoJob")
+	}
+}
+
 func TestCLIRepairReportsAndAppliesOrphans(t *testing.T) {
 	store := nyala.NewMemory()
 	previous := openStore
