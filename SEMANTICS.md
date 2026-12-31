@@ -116,6 +116,12 @@ readable and appendable, and a requeue records a tombstone without rewriting the
 table.
 `TestQ13DeadLetterAppendsOneRecord`
 
+**Q14 — a dead-letter entry can be discarded without requeueing it.** `Discard`
+removes one known entry by appending a version-checked discard tombstone in one
+transaction; it creates no queue item and does not move `headSeq` or `nextSeq`.
+An unknown sequence fails with `ErrNoJob` and changes nothing.
+`TestQ14DiscardRemovesDeadLetterWithoutRequeue`
+
 ---
 
 ## Worker (M2, implemented)

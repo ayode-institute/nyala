@@ -64,9 +64,10 @@ ships behind a mount guard.
 place and declared handlers. `nyala work` runs it and watches its handlers file
 for changes. W1–W5 are pinned by tests.
 
-**M3 — the CLI.** `nyala enqueue | peek | status --json | work | dlq retry`, with
-`install.sh` building `bin/nyala`. `status --json` is the supervisor surface; a
-dead-lettered job can be inspected and requeued without touching the store by hand.
+**M3 — the CLI.** `nyala enqueue | peek | status --json | work | dlq retry | dlq
+discard`, with `install.sh` building `bin/nyala`. `status --json` is the
+supervisor surface; a dead-lettered job can be inspected and requeued or
+discarded without touching the store by hand.
 
 **M4 — the first consumer** shipped on 2026-12-12 in another repository. This
 repository also carries an enabled board transition hook,
@@ -141,6 +142,8 @@ nyala enqueue --store-root /mounted/_queue --partition issue:o/p#1 --kind announ
 nyala status  --store-root /mounted/_queue --json
 nyala work    --store-root /mounted/_queue --handlers handlers.json --once
 nyala work    --store-root /mounted/_queue --handlers handlers.json --handlers-refresh 1s
+nyala dlq retry --store-root /mounted/_queue --partition issue:o/p#1 --seq 3
+nyala dlq discard --store-root /mounted/_queue --partition issue:o/p#1 --seq 4
 nyala repair  --store-root /mounted/_queue --json
 ```
 

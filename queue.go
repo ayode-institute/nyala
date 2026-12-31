@@ -524,6 +524,53 @@ func (q *Queue) Requeue(ctx context.Context, partition string, seq uint64) (Job,
 	return Job{}, ErrContended
 }
 
+// Discard removes a dead-lettered job without requeueing it. It appends a
+// discard tombstone in one version-checked transaction, so the dead-letter
+// table stays append-only; the queue partition and its head/next sequence are
+// untouched.
+func (q *Queue) Discard(ctx context.Context, partition string, seq uint64) error {
+	if err := q.validate(partition, "x"); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for attempt := 0; attempt < q.opts.Retries; attempt++ {
+		letter, letterVersion, err := q.readDeadLetter(ctx, partition)
+		if err != nil {
+			return err
+		}
+		index := -1
+		for i, item := range letter.Items {
+			if item.Seq == seq {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			return fmt.Errorf("%w: no dead letter at %s seq %d", ErrNoJob, partition, seq)
+		}
+		item := letter.Items[index]
+		tombstoneBody, err := json.Marshal(deadLetterTombstone{Discarded: true, ID: item.ID, Seq: item.Seq})
+		if err != nil {
+			return err
+		}
+		if _, err := q.transact(ctx, []TxOp{{
+			Kind:            TxAppend,
+			Path:            q.deadLetterPath(partition),
+			ExpectedVersion: letterVersion,
+			Data:            tombstoneBody,
+		}}); err != nil {
+			if errors.Is(err, ErrStale) {
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return ErrContended
+}
+
 // Status is what a supervisor reads.
 type Status struct {
 	Partition string `json:"partition"`
@@ -743,7 +790,8 @@ func (q *Queue) readDeadLetter(ctx context.Context, partition string) (DeadLette
 
 // parseDeadLetterItems decodes the JSONL dead-letter table. Each record is a
 // DeadLetterItem; a legacy aggregate {items,version} record is also accepted,
-// and a requeued tombstone removes its entry without rewriting the table.
+// and a requeue or discard tombstone removes its entry without rewriting the
+// table.
 func parseDeadLetterItems(data []byte) ([]DeadLetterItem, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil
@@ -786,13 +834,14 @@ func parseDeadLetterItems(data []byte) ([]DeadLetterItem, error) {
 			}
 			continue
 		}
-		if value, ok := probe["requeued"]; ok {
-			var requeued bool
-			if err := json.Unmarshal(value, &requeued); err == nil && requeued {
-				var tombstone deadLetterTombstone
-				if err := json.Unmarshal(trimmed, &tombstone); err != nil {
-					return nil, err
-				}
+		_, hasRequeued := probe["requeued"]
+		_, hasDiscarded := probe["discarded"]
+		if hasRequeued || hasDiscarded {
+			var tombstone deadLetterTombstone
+			if err := json.Unmarshal(trimmed, &tombstone); err != nil {
+				return nil, err
+			}
+			if tombstone.Requeued || tombstone.Discarded {
 				key := deadLetterKey(tombstone.ID, tombstone.Seq)
 				if at, ok := index[key]; ok {
 					items = append(items[:at], items[at+1:]...)
@@ -801,8 +850,8 @@ func parseDeadLetterItems(data []byte) ([]DeadLetterItem, error) {
 						index[deadLetterKey(items[i].ID, items[i].Seq)] = i
 					}
 				}
-				continue
 			}
+			continue
 		}
 		var item DeadLetterItem
 		if err := json.Unmarshal(trimmed, &item); err != nil {

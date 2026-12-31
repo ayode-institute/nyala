@@ -57,6 +57,13 @@ depth=$("$nyala" status --store-root "$store" --partition smoke --json | python3
 "$nyala" dlq retry --store-root "$store" --partition smoke --seq 1 >/dev/null
 depth=$("$nyala" status --store-root "$store" --partition smoke --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["depth"])')
 [[ "$depth" == "1" ]] || fail "depth $depth after requeue"
+"$nyala" work --store-root "$store" --handlers "$work/handlers.json" --once --partitions smoke >/dev/null
+"$nyala" dlq discard --store-root "$store" --partition smoke --seq 2 >/dev/null
+if "$nyala" peek --store-root "$store" --partition smoke --dlq --json | grep -q 'no handler declared'; then
+    fail "the discarded dead letter remains"
+fi
+depth=$("$nyala" status --store-root "$store" --partition smoke --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["depth"])')
+[[ "$depth" == "0" ]] || fail "depth $depth after discard release"
 
 # 4. Repair reports and removes legacy unreachable item documents.
 printf '%s\n' '{"id":"orphan","seq":99,"kind":"smoke"}' > "$store/queue/smoke/@0000000000000099"
@@ -66,4 +73,4 @@ printf '%s\n' '{"id":"orphan","seq":99,"kind":"smoke"}' > "$store/queue/smoke/@0
 "$nyala" repair --store-root "$store" --partition smoke --apply --json >/dev/null
 [[ ! -f "$store/queue/smoke/@0000000000000099" ]] || fail "repair apply left the orphan"
 
-echo "PASS — a real mount: atomic durable enqueue, @-named documents, a declared handler settling a job, dead-letter on an undeclared kind, a CLI requeue, and orphan repair"
+echo "PASS — a real mount: atomic durable enqueue, @-named documents, a declared handler settling a job, dead-letter on an undeclared kind, a CLI requeue and discard, and orphan repair"
