@@ -130,7 +130,8 @@
           "commit": "string",
           "check": "string"
         }
-      }
+      },
+      "mayAdvanceHead": true
     },
     "reviewed": {
       "agents": [
@@ -212,7 +213,8 @@
           "status": "string",
           "commit": "string"
         }
-      }
+      },
+      "mayAdvanceHead": true
     },
     "disposition": {
       "agents": [
